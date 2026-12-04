@@ -1,10 +1,10 @@
-# free-games-claimer-remaster
+# games-claimer
 
 <p align="center">
   <img alt="logo-free-games-claimer" src="https://user-images.githubusercontent.com/493741/214588518-a4c89998-127e-4a8c-9b1e-ee4a9d075715.png" />
 </p>
 
-> **Not a fork** – a complete ground-up Python remaster inspired by [vogler/free-games-claimer](https://github.com/vogler/free-games-claimer). 
+> Customized fork of [P-Adamiec/Free-Games-Claimer-Remaster](https://github.com/P-Adamiec/Free-Games-Claimer-Remaster), originally inspired by [vogler/free-games-claimer](https://github.com/vogler/free-games-claimer). 
 >
 > ℹ️ **Are you coming from the original Node.js version?**  
 > For a comprehensive, file-by-file breakdown of what changed, dropped features, stealth automation upgrades, and architectural differences, **please read [MODIFICATIONS.md](./MODIFICATIONS.md).**
@@ -37,8 +37,8 @@ Runs as a Docker container with a built-in scheduler (every 12 hours). Login via
 ### 1. Clone and configure
 
 ```bash
-git clone https://github.com/P-Adamiec/free-games-claimer-remaster.git
-cd free-games-claimer-remaster
+git clone https://github.com/poppaul95/games-claimer.git
+cd games-claimer
 cp .env.example .env  # or edit the existing .env
 ```
 
@@ -102,6 +102,7 @@ Options are set via environment variables in `.env`:
 | `NOVNC_PORT` | `7080` | noVNC web access port. |
 | `VNC_IP` | `localhost`| Custom IP/Hostname for VNC notification links. |
 | `SCHEDULER_HOURS`| `12` | Hours interval for the built-in scheduler runs. |
+| `STORE_TIMEOUT`  | `900` | Per-store execution timeout in seconds (cleans up Chrome and moves to the next store on timeout). |
 | `VNC_LOGIN_TIMEOUT`| `180` | Seconds to wait for you to log in via VNC manually. |
 | `EG_EMAIL` | | Epic Games login email. |
 | `EG_PASSWORD` | | Epic Games login password. |
@@ -163,10 +164,12 @@ docker compose run --rm app python main.py steam gog --once
 ## Architecture
 
 ```
-free-games-claimer-remaster/
-├── main.py                 # Entry point + scheduler + CLI
+games-claimer/
+├── main.py                 # Entry point + scheduler + CLI + run_once_stores.json trigger
+├── run-claimer.js          # Home-server wrapper & Discord embed summary reporter
 ├── docker-compose.yml      # Container configuration
-├── Dockerfile              # Ubuntu + Chrome + TurboVNC + Python
+├── Dockerfile              # Ubuntu + Chrome + TurboVNC + xdotool + Python
+├── docker-entrypoint.sh    # Lock cleanup, X11 wait, TurboVNC/noVNC startup
 ├── MODIFICATIONS.md        # Codebase overhaul technical reference
 ├── WINDOWS_BEGINNER_GUIDE.md
 ├── .env                    # Your local configuration (gitignored)
@@ -174,9 +177,10 @@ free-games-claimer-remaster/
 └── src/
     ├── version.py          # Version string
     ├── core/               # Shared engine components
+    │   ├── browser_utils.py# Safe CDP eval, xdotool/JS blocker dismissal, iframe & click helpers
     │   ├── claimer.py      # BaseClaimer & CDP stealth patches
     │   ├── config.py       # Typed configuration loader (.env → Python)
-    │   ├── database.py     # SQLAlchemy models & SQLite engine
+    │   ├── database.py     # SQLAlchemy models, SQLite engine & legacy JSON export
     │   └── notifier.py     # Modular Discord/Apprise webhooks
     └── stores/             # Store-specific claiming modules
         ├── epic.py         # Epic Games Store
@@ -188,13 +192,13 @@ free-games-claimer-remaster/
 
 ### How it works
 
-1. **Scheduler** (`main.py`) runs every 12 hours
-2. Each store module **starts its own browser** with an isolated profile, securely recalling session cookies (`--restore-last-session`).
-3. **Login detection** checks the page DOM (not just cookies/DB).
-4. **Stealth profiles** are injected via `nodriver` directly via Official Chrome binaries before any page loads.
+1. **Scheduler** (`main.py`) runs every `SCHEDULER_HOURS` (default 12 hours), or on-demand via CLI / `data/run_once_stores.json` (including `manual_login` mode).
+2. Each store module **starts its own browser** with an isolated profile, recalling session cookies (`--restore-last-session`), with Chrome password manager/passkeys/autofill disabled via managed policy and per-store timeouts (`STORE_TIMEOUT`).
+3. **Login detection** checks the page DOM (not just cookies/DB), with automatic space/case normalization for `EG_OTPKEY` and `PG_OTPKEY`.
+4. **Stealth & resilience** are handled via `nodriver` CDP patches and `browser_utils.py` (timeout-guarded JS evaluation, `xdotool`/Escape native dialog dismissal, and out-of-process iframe handling).
 5. **Game discovery** utilizes specialized scrapers (like reading SteamDB to circumvent typical lists).
-6. **Robust Database Storage** verifies historical success in `fgc.db` (SQLite) to block aggressive overlapping.
-7. **Clean Notifications** dispatch to you dynamically based on the toggles configured in the `.env` settings.
+6. **Robust Database Storage** verifies historical success in `fgc.db` (SQLite) and exports legacy per-store JSON state (`data/*.json`) for external tooling such as `run-claimer.js`.
+7. **Clean Notifications** filter out already-owned/skipped games and dispatch claimed, manual-action, and error summaries based on `.env` settings.
 
 ---
 
@@ -221,22 +225,14 @@ For other services, [apprise](https://github.com/caronc/apprise) natively suppor
 
 ## Credits
 
-Inspired by [vogler/free-games-claimer](https://github.com/vogler/free-games-claimer) – the original Node.js project.
-This remaster is a **completely independent rewrite** in Python, not a fork.
+- Based on [P-Adamiec/Free-Games-Claimer-Remaster](https://github.com/P-Adamiec/Free-Games-Claimer-Remaster).
+- Originally inspired by [vogler/free-games-claimer](https://github.com/vogler/free-games-claimer) – the original Node.js project.
 
 ---
 
 ## License
 
 [AGPL-3.0](./LICENSE)
-
----
-
-## Analytics
-
-[![Star History Chart](https://api.star-history.com/svg?repos=P-Adamiec/Free-Games-Claimer-Remaster&type=Date)](https://www.star-history.com/?repos=P-Adamiec%2FFree-Games-Claimer-Remaster&type=date&legend=bottom-right)
-
-![Alt](https://repobeats.axiom.co/api/embed/5c6416eef2d3371808c7d1d50418546103b351f4.svg "Repobeats analytics image")
 
 ---
 
