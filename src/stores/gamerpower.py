@@ -76,13 +76,11 @@ class GamerPowerClaimer(BaseClaimer):
                     "giveaway_url": giveaway_url,
                 })
 
-            # 2. Global deduplication against DB (already claimed in Steam, Epic, GOG, etc)
             db_titles = await self._get_claimed_titles_from_db()
             unique_gp = []
             for gp in games:
                 norm = self._normalize_title(gp["title"])
-                is_dup = any(s in norm or norm in s for s in db_titles)
-                if is_dup:
+                if norm in db_titles:
                     logger.debug("GamerPower duplicate (already processed globally): %s", gp["title"])
                 else:
                     unique_gp.append(gp)
@@ -361,7 +359,7 @@ class GamerPowerClaimer(BaseClaimer):
                                     return;
                                 }
                             }
-                        })""" + f'("{email}")')
+                        })(""" + json.dumps(email) + ")")
                     await self.sleep(0.5)
 
                     # Fill password
@@ -373,7 +371,7 @@ class GamerPowerClaimer(BaseClaimer):
                                 inp.dispatchEvent(new Event('input', { bubbles: true }));
                                 inp.dispatchEvent(new Event('change', { bubbles: true }));
                             }
-                        })""" + f'("{password}")')
+                        })(""" + json.dumps(password) + ")")
                     await self.sleep(0.5)
 
                     await self.page.evaluate("""
@@ -422,8 +420,6 @@ class GamerPowerClaimer(BaseClaimer):
                     if "claimed" in body_after or "success" in body_after or "congratulations" in body_after:
                         claimed = True
                         break
-                    claimed = True
-                    break
                 await self.sleep(2)
 
             if claimed:

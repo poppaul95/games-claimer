@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 import logging
+import re
+from datetime import datetime, timezone
 
 import nodriver as uc
 import pyotp
-from tenacity import retry, stop_after_attempt, wait_exponential
 
 from src.core.claimer import BaseClaimer, now_str, filenamify
+from src.core.browser_utils import safe_eval, dismiss_blockers, click_by_text, wait_until
 from src.core.config import cfg
 from src.core.database import async_session, get_or_create
 from src.core.notifier import notify, format_game_list
@@ -26,16 +27,11 @@ JSON_FILE = cfg._data_dir / "prime-gaming.json"
 
 
 def _save_to_json(title: str, *, code: str = "", store: str = "", url: str = "", status: str = "") -> None:
-    """Append/update a game entry in prime-gaming.json alongside the SQLite DB.
-    
-    Only saves games with actual codes (GOG, Legacy Games, etc.).
-    Skips if the title already exists with a code (no duplicates).
-    """
+    """Append/update a game entry in prime-gaming.json alongside the SQLite DB."""
     try:
         data: dict = {}
         if JSON_FILE.exists():
             data = json.loads(JSON_FILE.read_text(encoding="utf-8"))
-        # Skip if already saved with a code (no duplicates)
         if title in data and data[title].get("code"):
             return
         data[title] = {
@@ -56,91 +52,76 @@ class PrimeGamingClaimer(BaseClaimer):
     async def run(self) -> None:
         """Main entry point: find and claim free games from Prime Gaming."""
         logger.debug("Starting Prime Gaming claiming flow")
+        fallback_user = cfg.pg_email or self.get_fallback_user()
+        self.user = fallback_user
+
         try:
-            # Step 1: Open a browser and navigate to the Prime Gaming claims page
+            await self.clear_login_issue(fallback_user)
+
+            # Step 1: Open a browser and navigate to Prime Gaming claims page
             await self.start_browser()
             await self.page.get(URL_CLAIM)
             await self.sleep(4)
 
             # Step 2: Make sure we are logged into Amazon
-            await self._ensure_logged_in()
+            if not await self._ensure_logged_in():
+                logger.error("Aborting Prime Gaming claim flow due to login failure.")
+                await self.report_login_issue(fallback_user, "Failed to sign in")
+                return
+
+            if self.user:
+                await self.clear_login_issue(self.user)
 
             # Step 3: Find and claim all available free games
-            await self._claim_internal_games()
-
-            # Note: GOG codes extracted here are redeemed later by main.py
-            # to avoid browser profile conflicts (GOG needs its own browser).
+            await self._claim_games_flow()
 
         except Exception as exc:
-            logger.exception("Fatal error")
+            logger.exception("Fatal error in Prime Gaming claimer")
+            await self.report_login_issue(self.user or fallback_user, str(exc))
             if cfg.notify_errors:
                 await notify(f"prime-gaming failed: {exc}")
         finally:
-            # Export claimed games with codes to a JSON file for user convenience
             try:
                 await self._export_legacy_json()
             except Exception as e:
                 logger.error("Failed to export legacy JSON: %s", e)
 
-            # Summary notifications
-            if self.notify_games and cfg.notify_summary:
-                self.logger.info("Prime Gaming claimer finished with %d games.", len(self.notify_games))
+            # Deduplicate notify_games by title before finishing
+            seen_titles = set()
+            unique_notify = []
+            for g in self.notify_games:
+                t = g.get("title")
+                if t and t not in seen_titles:
+                    seen_titles.add(t)
+                    unique_notify.append(g)
+            self.notify_games = unique_notify
 
-            # Always close the browser when done
+            if self.notify_games and cfg.notify_summary:
+                self.logger.info("Prime Gaming claimer finished with %d game notification(s).", len(self.notify_games))
+
             await self.close_browser()
 
-            # --- Note: GOG code redemption was moved to main.py to execute post-run cleanly ---
+    # ------------------------------------------------------------------
+    # Legacy JSON export
+    # ------------------------------------------------------------------
 
     async def _export_legacy_json(self) -> None:
-        """Export all Prime games with codes to data/prime-gaming.json.
-        
-        This file is a convenience export for users who want to see their
-        claimed codes in a readable format. Only includes games with actual
-        redeemable codes (not account-linked games like Epic or Amazon).
-        """
-        import json
-        from pathlib import Path
-        from sqlalchemy import select
-        from src.core.database import ClaimedGame
-        
-        async with async_session() as session:
-            stmt = select(ClaimedGame).where(ClaimedGame.store == "prime")
-            result = await session.execute(stmt)
-            prime_games = result.scalars().all()
-            
-        out = {}
-        for g in prime_games:
-            usr = g.user or "unknown"
-            if usr not in out:
-                out[usr] = {}
-            if g.code:
-                out[usr][g.title] = {
-                    "title": g.title,
-                    "code": g.code,
-                    "status": g.status,
-                    "url": g.url,
-                    "store": g.store,
-                }
-                
-        out_file = Path(cfg._data_dir) / "prime-gaming.json"
-        with open(out_file, "w", encoding="utf-8") as f:
-            json.dump(out, f, indent=4, ensure_ascii=False)
+        """Export claimed games from DB to legacy JSON files via unified database exporter."""
+        from src.core.database import export_legacy_jsons
+        await export_legacy_jsons()
 
     # ------------------------------------------------------------------
     # Login
     # ------------------------------------------------------------------
 
-    async def _ensure_logged_in(self, silent_if_logged_in: bool = False) -> None:
-        """Check if logged in; if not, click 'Sign in' in a loop until logged in.
-
-        Matches the JS pattern: sometimes after Amazon login completes,
-        Prime Gaming still shows 'Sign in' and needs another click to finalize.
-        This while loop keeps clicking and re-checking.
-        """
-        await self.sleep(3)
+    async def _ensure_logged_in(self, *, silent_if_logged_in: bool = False) -> bool:
+        """Check if logged into Amazon. If not, try automatic login or VNC fallback."""
+        await self._ensure_page_alive()
+        await self.sleep(2)
 
         async def _is_logged_in() -> bool:
-            result = await self.page.evaluate(
+            result = await safe_eval(
+                self.page,
                 """
                 JSON.stringify((() => {
                     const el = document.querySelector('[data-a-target="user-dropdown-first-name-text"]');
@@ -150,25 +131,28 @@ class PrimeGamingClaimer(BaseClaimer):
                     }
                     return { loggedIn: false, user: '' };
                 })())
-                """
+                """,
+                timeout=5.0,
             )
             try:
                 data = json.loads(result) if isinstance(result, str) else {}
             except (json.JSONDecodeError, TypeError):
                 data = {}
             if data.get("loggedIn"):
-                self.user = data.get("user", "") or "unknown"
+                self.user = cfg.pg_email or data.get("user", "") or "PrimeUser"
                 return True
             return False
 
         async def _has_sign_in_button() -> bool:
-            result = await self.page.evaluate(
+            result = await safe_eval(
+                self.page,
                 """
                 JSON.stringify({
-                    found: !!Array.from(document.querySelectorAll('button'))
-                        .find(b => b.textContent.trim() === 'Sign in')
+                    found: !!Array.from(document.querySelectorAll('button, a'))
+                        .find(b => (b.textContent || '').trim() === 'Sign in')
                 })
-                """
+                """,
+                timeout=5.0,
             )
             try:
                 data = json.loads(result) if isinstance(result, str) else {}
@@ -179,112 +163,140 @@ class PrimeGamingClaimer(BaseClaimer):
         if await _is_logged_in():
             if not silent_if_logged_in:
                 self.log_signed_in()
-            return
-            
+            return True
+
         if silent_if_logged_in:
             logger.warning("Session lost mid-operation! Attempting re-login…")
 
-        # --- Login loop: keep clicking "Sign in" until logged in ---
         email, password = cfg.pg_email, cfg.pg_password
         max_attempts = 5
 
         for attempt in range(max_attempts):
             if not await _has_sign_in_button():
-                # No sign in button, but also not logged in — wait a moment and recheck
                 await self.sleep(3)
                 if await _is_logged_in():
                     break
-                # Maybe page hasn't loaded yet, reload
                 await self.page.get(URL_CLAIM)
                 await self.sleep(4)
                 if await _is_logged_in():
                     break
                 continue
 
-            logger.warning("'Sign in' button found (attempt %d/%d) – clicking…",
-                           attempt + 1, max_attempts)
+            logger.warning("'Sign in' button found (attempt %d/%d) – clicking…", attempt + 1, max_attempts)
 
-            # Click the Sign in button
-            sign_in_btn = await self.page.find("Sign in", timeout=5)
-            if sign_in_btn:
-                await sign_in_btn.click()
-                await self.sleep(3)
+            try:
+                sign_in_clicked = await safe_eval(
+                    self.page,
+                    """
+                    (() => {
+                        const btn = Array.from(document.querySelectorAll('button, a'))
+                            .find(b => (b.textContent || '').trim() === 'Sign in');
+                        if (btn) { btn.click(); return true; }
+                        return false;
+                    })()
+                    """,
+                    timeout=5.0,
+                )
+                if not sign_in_clicked:
+                    continue
+            except Exception as e:
+                logger.warning("Clicking 'Sign in' failed: %s", e)
+                continue
 
-            if email and password:
-                # Check if we landed on Amazon login page
-                current_url = await self.page.evaluate("window.location.href")
-                if isinstance(current_url, str) and ("signin" in current_url or "ap/signin" in current_url):
-                    await self._do_login()
-            else:
-                if attempt == 0:
-                    logger.warning("PG_EMAIL / PG_PASSWORD not set. Waiting for VNC login...")
-                    
-                    async def _vnc_check() -> bool:
-                        if await _is_logged_in():
-                            return True
-                            
-                        # Workaround: sometimes Amazon redirects to home page but drops
-                        # the auth session, requiring a second 'Sign in' click manually.
-                        url = await self.page.evaluate("window.location.href")
-                        if isinstance(url, str) and ("claims/home" in url or "gaming.amazon" in url):
-                            if await _has_sign_in_button():
-                                btn = await self.page.find("Sign in", timeout=1)
-                                if btn:
-                                    logger.info("Auto-clicking 'Sign in' again during manual wait (redirect bug)...")
-                                    await btn.click()
-                                    await self.sleep(3)
-                        return False
-
-                    logged_in = await self._wait_for_vnc_login(_vnc_check)
-                    if not logged_in:
-                        logger.warning("VNC login timed out – skipping.")
-                        return
-
-            # Navigate back to claims page and re-check
-            await self.page.get(URL_CLAIM)
             await self.sleep(4)
+            await self._ensure_page_alive()
 
-            if await _is_logged_in():
-                break
-        else:
-            logger.warning("Failed to sign in after %d attempts – skipping.", max_attempts)
-            return
+            # Manual login mode: skip automated typing and go directly to VNC
+            if self.manual_login or not email or not password:
+                if self.manual_login:
+                    logger.info("Manual login mode active. Waiting for Amazon VNC login...")
+                else:
+                    logger.warning("PG_EMAIL/PG_PASSWORD missing. Waiting for VNC login...")
+                logged_in = await self._wait_for_vnc_login(_is_logged_in)
+                if not logged_in:
+                    logger.warning("VNC login timed out – skipping.")
+                    return False
+                self.log_signed_in()
+                return True
 
-        self.log_signed_in()
+            # Automatic login
+            try:
+                await self._do_login()
+            except Exception as exc:
+                logger.warning("Automated login attempt failed: %s", exc)
+
+            # Wait up to 30s to see if login finished
+            for _ in range(15):
+                await self.sleep(2)
+                await self._ensure_page_alive()
+                if await _is_logged_in():
+                    self.log_signed_in()
+                    return True
+
+        logger.warning("Automated login exhausted. Falling back to VNC login...")
+        logged_in = await self._wait_for_vnc_login(_is_logged_in)
+        if logged_in:
+            self.log_signed_in()
+            return True
+        return False
 
     async def _do_login(self) -> None:
-        """Fill in email + password on the Amazon login page."""
+        """Fill in email + password on the Amazon login page with passkey mitigation."""
         email = cfg.pg_email
         password = cfg.pg_password
 
-        # Email field
+        # 1. Email field
         email_input = await self.page.find("#ap_email", timeout=10)
         if not email_input:
             email_input = await self.page.find('[name="email"]', timeout=5)
+
         if email_input:
-            await email_input.apply('(el) => { let setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set; if(setter) setter.call(el, ""); el.dispatchEvent(new Event("input", {bubbles: true})); }')
+            await email_input.apply(
+                '(el) => { let setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set; if(setter) setter.call(el, ""); el.dispatchEvent(new Event("input", {bubbles: true})); }'
+            )
             await email_input.send_keys(email)
             continue_btn = await self.page.find("#continue", timeout=5)
             if continue_btn:
                 await continue_btn.click()
                 await self.sleep(2)
 
-        # Password field
-        password_input = await self.page.find("#ap_password", timeout=10)
+        # 2. Passkey sheet dismissal & password fallback
+        await dismiss_blockers(self.page)
+
+        # If Amazon showed a passkey prompt or option, click "Sign in with your password"
+        passkey_alternatives = [
+            "sign in with your password",
+            "sign in with password",
+            "other ways to sign in",
+            "use password",
+            "try another way",
+        ]
+        clicked_alt = await click_by_text(self.page, passkey_alternatives, exact=False, timeout=3.0)
+        if clicked_alt:
+            logger.debug("Clicked alternative login option: '%s'", clicked_alt)
+            await self.sleep(2)
+
+        # 3. Password field
+        password_input = await self.page.find("#ap_password", timeout=15)
         if not password_input:
             password_input = await self.page.find('[name="password"]', timeout=5)
+
         if password_input:
-            await password_input.apply('(el) => { let setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set; if(setter) setter.call(el, ""); el.dispatchEvent(new Event("input", {bubbles: true})); }')
+            await password_input.apply(
+                '(el) => { let setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set; if(setter) setter.call(el, ""); el.dispatchEvent(new Event("input", {bubbles: true})); }'
+            )
             await password_input.send_keys(password)
+            submit_btn = await self.page.find("#signInSubmit", timeout=5)
+            if submit_btn:
+                await submit_btn.click()
+                await self.sleep(4)
+        else:
+            logger.warning("Password input not found within timeout. Dismissing blockers...")
+            await dismiss_blockers(self.page)
 
-        submit_btn = await self.page.find("#signInSubmit", timeout=5)
-        if submit_btn:
-            await submit_btn.click()
-            await self.sleep(4)
-
-        # Handle MFA (TOTP authenticator app)
+        # 4. MFA (TOTP)
         if cfg.pg_otpkey:
-            await self.sleep(3)
+            await self.sleep(2)
             try:
                 otp_input = await self.page.find("input[name='otpCode']", timeout=5)
                 if otp_input:
@@ -295,115 +307,96 @@ class PrimeGamingClaimer(BaseClaimer):
                     if submit:
                         await submit.click()
                         await self.sleep(4)
-            except Exception:
-                pass  # No MFA prompt
+            except Exception as err:
+                logger.warning("Failed to submit TOTP: %s", err)
 
-        # Handle Amazon security code verification (shopping app push / SMS code).
-        # Amazon may ask the user to enter a code sent to their Amazon shopping app
-        # or via SMS. This requires manual intervention via VNC.
+        # 5. Handle security code verification challenge
         await self._handle_security_code_challenge()
 
-    # ------------------------------------------------------------------
-    # Amazon security code (2FA via shopping app / SMS)
-    # ------------------------------------------------------------------
-
     async def _handle_security_code_challenge(self) -> None:
-        """Detect and handle Amazon's security code verification page.
-
-        Amazon sometimes requires a security code sent via the Amazon shopping
-        app or SMS after login. This page shows "Enter security code" with a
-        text input and a "Verify" button. Since we can't read the code
-        programmatically, we notify the user and wait for manual VNC entry.
-        """
-        # Give page a bit more time to render any popups/challenges
+        """Detect and handle Amazon's security code verification page via VNC."""
         await self.sleep(2)
-        
-        # Check if we landed on a security code page
-        is_security_page = await self.page.evaluate("""
+        is_security_page = await safe_eval(
+            self.page,
+            """
             (() => {
                 const body = (document.body?.innerText || '').toLowerCase();
-                // Detect both English and common variations, including SMS OTP
                 return body.includes('enter security code') ||
-                       body.includes('security code') && body.includes('verify') ||
-                       body.includes('enter your code') && body.includes('amazon') ||
+                       (body.includes('security code') && body.includes('verify')) ||
+                       (body.includes('enter your code') && body.includes('amazon')) ||
                        body.includes('approval required') ||
-                       body.includes('approve the notification') ||
-                       body.includes('two-step verification') ||
-                       body.includes('one time password') ||
-                       body.includes('text message with a one time password');
+                       body.includes('approve the notification');
             })()
-        """)
+            """,
+            timeout=5.0,
+        )
 
-        if not is_security_page:
-            return
+        if is_security_page:
+            logger.warning("⚠ Amazon requires security verification! Enter the code via VNC.")
+            if cfg.notify_login_request:
+                await notify(f"**Prime Gaming** requires Amazon 2FA verification! Open http://{cfg.vnc_ip}:{cfg.novnc_port or 6080} to approve.")
 
-        logger.warning("⚠️ Amazon security code verification required! "
-                       "Enter the code via VNC (noVNC web interface).")
-
-        # _wait_for_vnc_login already sends a clean notification with the
-        # correct localhost URL, so we don't send a separate one here.
-
-        # Wait for the user to enter the code and the page to move on.
-        # Uses the same timeout as VNC manual login (VNC_LOGIN_TIMEOUT).
-        async def _security_code_done() -> bool:
-            body = await self.page.evaluate(
-                "(document.body?.innerText || '').toLowerCase()"
-            )
-            # If the page no longer shows the security code prompt, we're done
-            return not (
-                'enter security code' in body or
-                'approval required' in body or
-                ('security code' in body and 'verify' in body) or
-                'two-step verification' in body or
-                'one time password' in body
-            )
-
-        msg = (f"**{self.store_name}** requires Amazon SMS/2FA Verification! "
-               f"Open http://{cfg.vnc_ip}:{cfg.novnc_port or 7080} to enter the OTP code via VNC "
-               f"(waiting {cfg.vnc_login_timeout}s).")
-
-        resolved = await self._wait_for_vnc_login(_security_code_done, custom_msg=msg)
-        if resolved:
-            logger.info("✓ Security code accepted — continuing.")
-        else:
-            logger.warning("Security code timeout — login may have failed.")
+            for _ in range(60):
+                await self.sleep(2)
+                await self._ensure_page_alive()
+                done = await safe_eval(
+                    self.page,
+                    """
+                    (() => {
+                        const url = window.location.href;
+                        return url.includes('claims/home') || url.includes('luna.amazon.com') && !url.includes('/ap/');
+                    })()
+                    """,
+                    timeout=5.0,
+                )
+                if done:
+                    logger.info("Security code verified successfully!")
+                    return
 
     # ------------------------------------------------------------------
-    # Scroll until stable (port from original JS)
+    # Scrolling & Tab Management
     # ------------------------------------------------------------------
+
+    async def _ensure_page_alive(self) -> None:
+        """Check if CDP session is responsive and re-apply tab stealth on recovery."""
+        try:
+            await safe_eval(self.page, "window.location.href", timeout=3.0)
+        except Exception:
+            logger.warning("CDP session lost — attempting to recover...")
+            try:
+                tabs = self.browser.tabs
+                if tabs:
+                    self.page = tabs[0]
+                else:
+                    self.page = await self.browser.get("about:blank")
+                await self._setup_tab(self.page)
+                logger.info("Recovered CDP session on tab: %s", getattr(self.page.target, "url", "unknown"))
+            except Exception:
+                logger.exception("Session recovery failed — opening fresh tab.")
+                self.page = await self.browser.get("about:blank")
+                await self._setup_tab(self.page)
 
     async def _scroll_until_stable(self) -> None:
-        """Scroll down repeatedly until the page height stabilizes (all games loaded).
-
-        The original JS uses ``page.keyboard.press('PageDown')`` which sends a
-        physical key event to the **focused element** — the game list is inside
-        a nested scrollable container, NOT the window.  ``window.scrollBy()``
-        would scroll the wrong element and never trigger lazy-loading.
-
-        We simulate this by:
-        1. Clicking inside the games container to focus it
-        2. Using keyboard-style scroll via JS ``dispatchEvent(new KeyboardEvent(...))``
-           or direct ``scrollBy`` on the correct container element
-        3. Measuring ``.scrollHeight`` until it stabilizes (``waitUntilStable`` pattern)
-        """
-        # Click into the page to ensure focus is on the scrollable area
+        """Scroll through the games list until all lazy-loaded cards are visible."""
+        logger.debug("Scrolling page to load all games...")
         try:
-            await self.page.evaluate(
-                """document.querySelector('.tw-full-width')?.click()"""
-            )
+            await safe_eval(self.page, "document.querySelector('.tw-full-width')?.click()", timeout=3.0)
         except Exception:
             pass
 
         prev_height = None
         stable_count = 0
-        for _ in range(40):  # safety limit
-            height = await self.page.evaluate(
-                """(() => {
+        for _ in range(40):
+            height = await safe_eval(
+                self.page,
+                """
+                (() => {
                     const container = document.querySelector('div[data-a-target="offer-list-FGWP_FULL"]');
                     return container ? container.children.length : 0;
-                })()"""
+                })()
+                """,
+                timeout=5.0,
             )
-            logger.debug("scrollUntilStable cardCount=%s", height)
             if height == prev_height:
                 stable_count += 1
                 if stable_count >= 3:
@@ -411,64 +404,34 @@ class PrimeGamingClaimer(BaseClaimer):
             else:
                 stable_count = 0
             prev_height = height
-            # Use scrollIntoView on the last child to trigger IntersectionObserver lazy loading
-            await self.page.evaluate(
-                """(() => {
+
+            await safe_eval(
+                self.page,
+                """
+                (() => {
                     const container = document.querySelector('div[data-a-target="offer-list-FGWP_FULL"]');
                     if (container && container.lastElementChild) {
                         container.lastElementChild.scrollIntoView({ behavior: 'instant', block: 'end' });
                     }
                     window.scrollTo(0, document.body.scrollHeight);
-                })()"""
+                })()
+                """,
+                timeout=5.0,
             )
-            await self.sleep(3)
+            await self.sleep(2)
 
     # ------------------------------------------------------------------
-    # Session recovery
+    # Claiming flow
     # ------------------------------------------------------------------
 
-    async def _ensure_page_alive(self) -> None:
-        """Check if the CDP tab/session is still responsive. If not, recover it.
-
-        After login (especially VNC manual login), the browser may open a new tab
-        or the original tab's CDP session may become invalid. This method detects
-        that and re-attaches to a working tab so navigation doesn't crash.
-        """
-        try:
-            # Quick health check: try to read the current URL
-            await self.page.evaluate("window.location.href")
-        except Exception:
-            logger.warning("CDP session lost — attempting to recover...")
-            try:
-                # Get all open tabs from the browser and pick the first valid one
-                tabs = self.browser.tabs
-                if tabs:
-                    self.page = tabs[0]
-                    logger.info("Recovered CDP session on tab: %s", self.page.target.url)
-                else:
-                    # No tabs at all — open a fresh one
-                    self.page = await self.browser.get("about:blank")
-                    logger.info("Opened new tab after session loss.")
-            except Exception:
-                logger.exception("Session recovery failed — opening fresh tab.")
-                self.page = await self.browser.get("about:blank")
-
-    # ------------------------------------------------------------------
-    # Claim games
-    # ------------------------------------------------------------------
-
-    @retry(stop=stop_after_attempt(2), wait=wait_exponential(min=3, max=15), reraise=True)
-    async def _claim_internal_games(self) -> None:
-        """Navigate to the games tab, load all, show stats, and claim."""
-        # Ensure the CDP session is still alive before navigating
-        # (login flow or VNC interaction may have invalidated the tab reference)
+    async def _claim_games_flow(self) -> None:
+        """Navigate to games tab, load cards, and process internal games followed by external games."""
         await self._ensure_page_alive()
-
         await self.page.get(URL_CLAIM)
         await self.sleep(4)
 
-        # Click the "Game" filter tab (may need a retry as the tab can load slowly)
-        for attempt in range(3):
+        # Click the "Game" filter tab
+        for _ in range(3):
             game_tab = await self.page.find('button[data-type="Game"]', timeout=10)
             if game_tab:
                 await game_tab.click()
@@ -476,256 +439,185 @@ class PrimeGamingClaimer(BaseClaimer):
                 break
             await self.sleep(2)
 
-        # Wait for the games container to appear (give it more time)
-        container_found = False
-        for _ in range(20):
-            has_container = await self.page.evaluate(
-                """!!document.querySelector('div[data-a-target="offer-list-FGWP_FULL"]')"""
-            )
-            if has_container:
-                container_found = True
-                break
-            await self.sleep(1)
-
-        if not container_found:
-            logger.warning("Games container not found after waiting. Trying to continue anyway.")
-
-        # Scroll until all games are loaded
+        # Scroll to load all cards
         await self._scroll_until_stable()
 
-        # --- DOM diagnostics (helps debug zero-game issues) ---
-        # NOTE: nodriver's evaluate() returns JS objects as Python lists,
-        # NOT dicts. We must JSON.stringify() in JS and json.loads() in Python.
-        import json
-
-        diag_raw = await self.page.evaluate(
-            """
-            JSON.stringify((() => {
-                const container = document.querySelector('div[data-a-target="offer-list-FGWP_FULL"]');
-                const tw = document.querySelector('.tw-full-width');
-                const allTargets = [...document.querySelectorAll('[data-a-target]')].map(
-                    el => el.getAttribute('data-a-target')
-                ).filter(t => t && t.includes('offer'));
-                const allCards = document.querySelectorAll('[data-a-target="item-card"]').length;
-                const allCollected = [...document.querySelectorAll('p')].filter(
-                    p => p.textContent.trim() === 'Collected'
-                ).length;
-                return {
-                    hasContainer: !!container,
-                    containerChildren: container ? container.children.length : 0,
-                    hasTwFullWidth: !!tw,
-                    allOfferTargets: allTargets.slice(0, 10),
-                    totalItemCards: allCards,
-                    totalCollectedPs: allCollected,
-                    currentURL: window.location.href,
-                };
-            })())
-            """
-        )
-        diag = json.loads(diag_raw) if isinstance(diag_raw, str) else {}
-        
-        # DOM diagnostics: Useful for debugging when 'containerChildren' is 0 or games aren't detected properly.
-        # logger.info("DOM diagnostics: container=%s, children=%s, totalCards=%s, collectedPs=%s, url=%s",
-        #              diag.get("hasContainer"), diag.get("containerChildren"),
-        #              diag.get("totalItemCards"), diag.get("totalCollectedPs"),
-        #              diag.get("currentURL"))
-        # logger.debug("offer targets: %s", diag.get("allOfferTargets"))
-
-        if diag.get("containerChildren", 0) == 0:
-            logger.warning("Container is empty or not found! It might be hidden or DOM structure changed.")
-
-        # --- DB Fetch to skip known codes ---
-        existing_codes_map = {}
-        if cfg.pg_force_check_collected:
-            from src.core.database import async_session, ClaimedGame
-            from sqlalchemy import select
-            async with async_session() as session:
-                stmt = select(ClaimedGame).where(ClaimedGame.store == "prime", ClaimedGame.code.isnot(None), ClaimedGame.code != "")
-                result = await session.execute(stmt)
-                for g in result.scalars().all():
-                    existing_codes_map[g.game_id or g.title] = g.code
-
-        # --- Statistics ---
-        force_check_str = "true" if cfg.pg_force_check_collected else "false"
-        stats_raw = await self.page.evaluate(
+        # Parse cards
+        stats_raw = await safe_eval(
+            self.page,
             f"""
             JSON.stringify((() => {{
-                const forceCheck = {force_check_str};
+                const forceCheck = {str(cfg.pg_force_check_collected).lower()};
                 const container = document.querySelector('div[data-a-target="offer-list-FGWP_FULL"]');
-                if (!container) return {{ collected: 0, unclaimed: 0, games: [], totalCards: 0 }};
-
-                // Count total item cards and collected ones
-                // Use container.children to get ALL cards (some may lack .item-card__action)
-                const allCards = container.querySelectorAll('.item-card__action');
-                // Also count direct children as backup for total
-                const containerChildren = container.children.length;
-                let totalCards = Math.max(allCards.length, containerChildren);
-                let collected = 0;
-                allCards.forEach(card => {{
-                    const ps = card.querySelectorAll('p');
-                    ps.forEach(p => {{ if (p.textContent.trim() === 'Collected') collected++; }});
-                }});
+                if (!container) return {{ games: [] }};
 
                 const actionCards = container.querySelectorAll('.item-card__action');
                 const games = [];
 
-                    actionCards.forEach(card => {{
-                        const btn = card.querySelector('button[data-a-target="FGWPOffer"]');
-                        const link = card.querySelector('a[data-a-target="FGWPOffer"]');
-                        let isUnclaimed = !!(btn || link);
-                        
-                        let targetIsHowToPlay = false;
-                        let targetBtn = btn || link;
-                        
-                        if (!isUnclaimed) {{
-                            if (!forceCheck) return;
-                            // Search for the how to play / play game button on collected games
-                            const htpBtn = Array.from(card.querySelectorAll('button, a')).find(b => b.textContent && (b.textContent.toLowerCase().includes('how to play') || b.textContent.toLowerCase().includes('play game')));
-                            if (!htpBtn) return;
+                actionCards.forEach(card => {{
+                    const btn = card.querySelector('button[data-a-target="FGWPOffer"]');
+                    const link = card.querySelector('a[data-a-target="FGWPOffer"]');
+                    const isUnclaimed = !!(btn || link);
 
-                            targetIsHowToPlay = true;
-                            targetBtn = htpBtn;
+                    let targetIsHowToPlay = false;
+                    if (!isUnclaimed) {{
+                        if (!forceCheck) return;
+                        const htpBtn = Array.from(card.querySelectorAll('button, a')).find(
+                            b => b.textContent && (b.textContent.toLowerCase().includes('how to play') || b.textContent.toLowerCase().includes('play game'))
+                        );
+                        if (!htpBtn) return;
+                        targetIsHowToPlay = true;
+                    }}
+
+                    let p = card;
+                    let titleText = 'Unknown';
+                    while (p && p.tagName !== 'BODY') {{
+                        const tEl = p.querySelector('.item-card-details__body__primary');
+                        if (tEl && tEl.textContent.trim()) {{
+                            titleText = tEl.textContent.trim();
+                            break;
                         }}
+                        if (p.getAttribute('aria-label')) {{
+                            titleText = p.getAttribute('aria-label').replace('Claim ', '').trim();
+                        }}
+                        p = p.parentElement;
+                    }}
 
-                        let p = card;
-                        let titleText = 'Unknown';
-                        while (p && p.tagName !== 'BODY') {{
-                            const tEl = p.querySelector('.item-card-details__body__primary');
-                            if (tEl && tEl.textContent.trim()) {{
-                                titleText = tEl.textContent.trim();
+                    const hrefValue = link ? link.getAttribute('href') : '';
+                    let detailUrl = '';
+                    const htpLink = card.querySelector('a[data-a-target="item-how-to-play"]');
+                    if (htpLink) {{
+                        detailUrl = htpLink.getAttribute('href') || '';
+                    }}
+                    if (!detailUrl) {{
+                        let ancestor = card;
+                        while (ancestor && ancestor.tagName !== 'BODY') {{
+                            if (ancestor.tagName === 'A' && ancestor.getAttribute('data-a-target') === 'learn-more-card') {{
+                                detailUrl = ancestor.getAttribute('href') || '';
                                 break;
                             }}
-                            if (p.getAttribute('aria-label')) {{
-                                titleText = p.getAttribute('aria-label').replace('Claim ', '').trim();
+                            const learnMore = ancestor.querySelector ? ancestor.querySelector('a[data-a-target="learn-more-card"]') : null;
+                            if (learnMore) {{
+                                detailUrl = learnMore.getAttribute('href') || '';
+                                break;
                             }}
-                            p = p.parentElement;
+                            ancestor = ancestor.parentElement;
                         }}
+                    }}
+                    if (!detailUrl && hrefValue) {{
+                        detailUrl = hrefValue;
+                    }}
 
-                        const hrefValue = link ? link.getAttribute('href') : '';
-                        
-                        // Extract detail URL from any link on the card (item-how-to-play or learn-more-card)
-                        let detailUrl = '';
-                        const htpLink = card.querySelector('a[data-a-target="item-how-to-play"]');
-                        if (htpLink) {{
-                            detailUrl = htpLink.getAttribute('href') || '';
-                        }}
-                        if (!detailUrl) {{
-                            // Walk up to find learn-more-card link
-                            let ancestor = card;
-                            while (ancestor && ancestor.tagName !== 'BODY') {{
-                                if (ancestor.tagName === 'A' && ancestor.getAttribute('data-a-target') === 'learn-more-card') {{
-                                    detailUrl = ancestor.getAttribute('href') || '';
+                    let platform = '';
+                    const urlToCheck = detailUrl || hrefValue;
+                    if (urlToCheck) {{
+                        const slugMatch = urlToCheck.match(/\\/claims\\/(.+?)\\/dp\\//);
+                        if (slugMatch) {{
+                            const slug = slugMatch[1].toLowerCase();
+                            const platformMap = {{
+                                'epic': 'epic games',
+                                'gog': 'gog',
+                                'legacy': 'legacy games',
+                                'aga': 'amazon',
+                                'ms': 'microsoft',
+                                'microsoft': 'microsoft',
+                                'ea': 'ea',
+                                'origin': 'ea',
+                            }};
+                            const parts = slug.split('-');
+                            for (let i = parts.length - 1; i >= 0; i--) {{
+                                if (platformMap[parts[i]]) {{
+                                    platform = platformMap[parts[i]];
                                     break;
                                 }}
-                                ancestor = ancestor.parentElement;
                             }}
                         }}
-                        
-                        // Extract platform from URL slug: /claims/game-name-PLATFORM/dp/
-                        // Known slugs: epic, gog, legacy, aga (amazon)
-                        let platform = '';
-                        if (detailUrl) {{
-                            const slugMatch = detailUrl.match(/\/claims\/(.+?)\/dp\//);
-                            if (slugMatch) {{
-                                const slug = slugMatch[1].toLowerCase();
-                                const platformMap = {{
-                                    'epic': 'epic games',
-                                    'gog': 'gog',
-                                    'legacy': 'legacy games',
-                                    'aga': 'amazon',
-                                }};
-                                // Scan ALL hyphen-separated segments (from end to start)
-                                // because the platform tag can appear anywhere in the slug
-                                const parts = slug.split('-');
-                                for (let i = parts.length - 1; i >= 0; i--) {{
-                                    if (platformMap[parts[i]]) {{
-                                        platform = platformMap[parts[i]];
-                                        break;
-                                    }}
-                                }}
-                            }}
-                        }}
+                    }}
 
-                        games.push({{
-                            title: titleText,
-                            href: hrefValue,
-                            detailUrl: detailUrl,
-                            platform: platform,
-                            type: btn ? 'internal' : 'external',
-                            alreadyCollected: targetIsHowToPlay,
-                        }});
+                    games.push({{
+                        title: titleText,
+                        href: hrefValue,
+                        detailUrl: detailUrl,
+                        platform: platform,
+                        type: btn ? 'internal' : 'external',
+                        alreadyCollected: targetIsHowToPlay,
                     }});
+                }});
 
-                games.reverse();
-
-                return {{
-                    collected,
-                    unclaimed: games.filter(g => !g.alreadyCollected).length,
-                    games,
-                    totalCards,
-                }};
+                return {{ games }};
             }})())
-            """
+            """,
+            timeout=15.0,
         )
-        stats = json.loads(stats_raw) if isinstance(stats_raw, str) else {}
 
-        total_cards = int(stats.get("totalCards", 0))
-        collected = int(stats.get("collected", 0))
+        try:
+            stats = json.loads(stats_raw) if isinstance(stats_raw, str) else {}
+        except Exception:
+            stats = {}
+
         all_games = stats.get("games", [])
-        
-        # When FORCE_CHECK is on, do NOT filter by existing codes — recheck everything
-        # Epic/Amazon will be caught and skipped Python-side after clicking
-        filtered_games = []
-        for g in all_games:
-            if not cfg.pg_force_check_collected and g.get("alreadyCollected") and existing_codes_map.get(g["title"]):
-                continue
-            filtered_games.append(g)
-
-        total = total_cards
-        unclaimed_new = len([g for g in filtered_games if not g.get("alreadyCollected")])
-        to_recheck = len([g for g in filtered_games if g.get("alreadyCollected")])
-
-        logger.info("Total games: %d | Already claimed: %d | Unclaimed: %d | To re-check (force): %d",
-                    total, collected, unclaimed_new, to_recheck)
-
-        if cfg.pg_force_check_collected:
-            logger.info("PG_FORCE_CHECK_COLLECTED is enabled: explicitly parsing already collected tiles lacking codes in DB.")
-
-        if not filtered_games:
-            logger.info("No unclaimed games or pending caches.")
+        if not all_games:
+            logger.info("No unclaimed games detected on Prime Gaming.")
             return
 
-        # --- Claim each game ---
-        logger.info("Claiming/Checking %d game(s)…", len(filtered_games))
-        for game_info in filtered_games:
-            # Note: For checking already collected codes, the 'type' might default to external due to lack of standard 'href' layout.
-            # But we can route them all to _claim_single_external which will scrape the external code properly.
-            # Actually, "How to play" doesn't strictly have a href, so it falls to 'internal'. 
-            # We'll just run _claim_single_external which has robust DOM scraping logic capable of catching the popup output!
-            if game_info.get("alreadyCollected"):
-                await self._claim_single_external(game_info)
-            else:
-                game_type = game_info.get("type", "internal")
-                if game_type == "internal":
-                    await self._claim_single_internal(game_info)
-                else:
-                    await self._claim_single_external(game_info)
+        # Partition: process internal games first, then external games
+        internal_games = [g for g in all_games if g.get("type") == "internal" and not g.get("alreadyCollected")]
+        external_games = [g for g in all_games if g not in internal_games]
+
+        logger.info("Found %d internal game(s) and %d external game(s) to process.", len(internal_games), len(external_games))
+
+        # ── Step A: Claim internal games ──
+        for game_info in internal_games:
+            await self._claim_single_internal(game_info)
+
+        # ── Step B: Claim external games ──
+        for game_info in external_games:
+            await self._claim_single_external(game_info)
+
+    async def _check_card_collected(self, title: str) -> bool:
+        """Check if a card with the given title is now marked 'Collected' or has no active claim button."""
+        res = await safe_eval(
+            self.page,
+            f"""
+            (() => {{
+                const cards = document.querySelectorAll('.item-card__action');
+                for (const card of cards) {{
+                    let p = card;
+                    let text = 'Unknown';
+                    while (p && p.tagName !== 'BODY') {{
+                        const tEl = p.querySelector('.item-card-details__body__primary');
+                        if (tEl && tEl.textContent.trim()) {{ text = tEl.textContent.trim(); break; }}
+                        if (p.getAttribute('aria-label')) {{ text = p.getAttribute('aria-label'); }}
+                        p = p.parentElement;
+                    }}
+                    if (text.includes({repr(title)}) || text === {repr(title)}) {{
+                        const body = (card.innerText || '').toLowerCase();
+                        if (body.includes('collected')) return true;
+                        const btn = card.querySelector('button');
+                        if (!btn || !btn.textContent.includes('Claim') || btn.disabled) return true;
+                    }}
+                }}
+                return false;
+            }})()
+            """,
+            timeout=5.0,
+        )
+        return bool(res)
 
     async def _claim_single_internal(self, game_info: dict) -> None:
-        """Claim a single internal Prime Gaming game via button click."""
+        """Claim a single internal Prime Gaming game via button click with verification."""
         title = game_info.get("title", "Unknown")
         href = game_info.get("href", "")
         url = BASE_URL + href.split("?")[0] if href else URL_CLAIM
+        user_key = cfg.pg_email or self.user or "PrimeUser"
 
         if cfg.dryrun:
-            logger.info("DRYRUN – skipped '%s'.", title)
+            logger.info("DRYRUN – skipped internal '%s'.", title)
             return
-            
-        # Ensure session hasn't expired mid-loop before processing the card
-        await self._ensure_logged_in(silent_if_logged_in=True)
 
         try:
-            claimed = await self.page.evaluate(
+            clicked = await safe_eval(
+                self.page,
                 f"""
                 (() => {{
                     const cards = document.querySelectorAll('.item-card__action');
@@ -738,7 +630,6 @@ class PrimeGamingClaimer(BaseClaimer):
                             if (p.getAttribute('aria-label')) {{ text = p.getAttribute('aria-label'); }}
                             p = p.parentElement;
                         }}
-                        
                         if (text.includes({repr(title)}) || text === {repr(title)}) {{
                             const btn = card.querySelector('button');
                             if (btn && btn.textContent.includes('Claim')) {{
@@ -749,90 +640,61 @@ class PrimeGamingClaimer(BaseClaimer):
                     }}
                     return false;
                 }})()
-                """
+                """,
+                timeout=5.0,
             )
 
-            if claimed:
-                await self.sleep(3)
-                logger.info("✓ Claimed '%s'!", title)
-                async with async_session() as session:
-                    obj, _ = await get_or_create(
-                        session, store="prime", user=self.user or "unknown",
-                        game_id=title, title=title, url=url, status="claimed",
-                    )
-                    obj.status = "claimed"
-                    await session.commit()
-                self.notify_games.append({"title": title, "url": url, "status": "claimed"})
-                await self.take_screenshot(f"prime_{filenamify(title)}")
-            else:
-                logger.warning("Could not click claim for '%s'.", title)
-                self.notify_games.append({"title": title, "url": url, "status": "failed"})
+            if clicked:
+                # Authoritatively verify that the card turned to 'Collected'
+                verified = await wait_until(lambda: self._check_card_collected(title), timeout=10.0, interval=1.0)
+                if verified:
+                    logger.info("✓ [bold green]Claimed & verified internal game:[/bold green] '%s'", title)
+                    async with async_session() as session:
+                        obj, _ = await get_or_create(
+                            session, store="prime", user=user_key,
+                            game_id=title, title=title, url=url, status="claimed",
+                        )
+                        obj.status = "claimed"
+                        await session.commit()
+                    self.notify_games.append({"title": title, "url": url, "status": "claimed"})
+                    await self.take_screenshot(f"prime_{filenamify(title)}")
+                    return
+                else:
+                    logger.warning("Clicked claim for '%s' but card did not turn to Collected.", title)
+
+            logger.warning("Could not complete claim for '%s'.", title)
+            self.notify_games.append({"title": title, "url": url, "status": "failed"})
 
         except Exception:
-            logger.exception("Failed to claim '%s'", title)
+            logger.exception("Failed to claim internal '%s'", title)
             self.notify_games.append({"title": title, "url": url, "status": "failed"})
 
     async def _claim_single_external(self, game_info: dict) -> None:
-        """Claim an external Prime Gaming game – get the code, redeem GOG, log others."""
+        """Claim an external Prime Gaming game, extract code, and re-scroll upon return."""
         title = game_info.get("title", "Unknown")
         href = game_info.get("href", "")
         detail_url = game_info.get("detailUrl", "")
-        platform = game_info.get("platform", "")  # From URL slug
+        platform = game_info.get("platform", "")
         url = BASE_URL + href.split("?")[0] if href else URL_CLAIM
+        user_key = cfg.pg_email or self.user or "PrimeUser"
 
         if cfg.dryrun:
             logger.info("DRYRUN – skipped external '%s'.", title)
             return
 
-        # Ensure session hasn't expired mid-loop before processing the card
-        await self._ensure_logged_in(silent_if_logged_in=True)
-
         try:
-            # Navigate directly to the detail page if we have a detail URL
-            # This is more reliable than finding and clicking the card by title
-            # (avoids issues with lazy-loaded cards disappearing after page reload)
-            if detail_url:
-                full_detail_url = BASE_URL + detail_url if detail_url.startswith('/') else detail_url
+            nav_target = detail_url or href
+            if nav_target:
+                full_detail_url = BASE_URL + nav_target if nav_target.startswith("/") else nav_target
                 await self.page.get(full_detail_url)
                 await self.sleep(4)
-
-                # Check if session was lost after navigation (Amazon sometimes
-                # drops the auth when navigating to game detail pages)
-                is_signed_out = await self.page.evaluate("""
-                    (() => {
-                        const btns = Array.from(document.querySelectorAll('button, a'));
-                        return btns.some(b => {
-                            const t = (b.textContent || '').trim();
-                            return t === 'Sign in' || t === 'Try Prime';
-                        });
-                    })()
-                """)
-                if is_signed_out:
-                    logger.warning("Session lost on detail page for '%s' — attempting re-login…", title)
-                    # Navigate back to claims page and re-authenticate
-                    await self.page.get(URL_CLAIM)
-                    await self.sleep(3)
-                    await self._ensure_logged_in()
-                    # Navigate back to the detail page after re-login
-                    await self.page.get(full_detail_url)
-                    await self.sleep(4)
-
-                claimed = True
+                await self._ensure_page_alive()
             else:
-                # Fallback: try clicking the card on the claims page
-                claimed = await self.page.evaluate(
+                # Click on the claims page
+                clicked = await safe_eval(
+                    self.page,
                     f"""
                     (() => {{
-                        const isAlreadyCollected = {str(game_info.get("alreadyCollected", False)).lower()};
-                        if ({repr(href)} && !isAlreadyCollected) {{
-                            const a = document.querySelector(`a[data-a-target="FGWPOffer"][href="${{{repr(href)}}}"]`) || 
-                                      document.querySelector(`a[href="${{{repr(href)}}}"]`);
-                            if (a) {{
-                                a.click();
-                                return true;
-                            }}
-                        }}
-                        
                         const cards = document.querySelectorAll('.item-card__action');
                         for (const card of cards) {{
                             let p = card;
@@ -843,239 +705,191 @@ class PrimeGamingClaimer(BaseClaimer):
                                 if (p.getAttribute('aria-label')) {{ text = p.getAttribute('aria-label'); }}
                                 p = p.parentElement;
                             }}
-                            
                             if (text.includes({repr(title)}) || text === {repr(title)}) {{
-                                const a = card.querySelector('a[data-a-target="FGWPOffer"]');
-                                const htp = Array.from(card.querySelectorAll('button, a')).find(b => b.textContent && (b.textContent.toLowerCase().includes('how to play') || b.textContent.toLowerCase().includes('play game')));
-                                const btnToClick = {str(game_info.get('alreadyCollected', False)).lower()} ? htp : (a || htp);
-                                
-                                if (btnToClick) {{
-                                    btnToClick.click();
-                                    return true;
-                                }}
+                                const a = card.querySelector('a[data-a-target="FGWPOffer"], a[data-a-target="item-how-to-play"]');
+                                if (a) {{ a.click(); return true; }}
                             }}
                         }}
                         return false;
                     }})()
-                    """
+                    """,
+                    timeout=5.0,
                 )
-
-            if not claimed:
-                logger.warning("Could not click claim for external '%s'.", title)
-                self.notify_games.append({"title": title, "url": url, "status": "failed"})
-                return
-
-            if not detail_url:
+                if not clicked:
+                    logger.warning("Could not navigate to external game '%s'", title)
+                    self.notify_games.append({"title": title, "url": url, "status": "failed"})
+                    return
                 await self.sleep(4)
 
-            # Click "Get game" / "Claim" / "Complete Claim" button
-            await self.page.evaluate(
-                """
-                (() => {
-                    const texts = ["Get game", "Claim", "Complete Claim"];
-                    const els = document.querySelectorAll('button, a');
-                    for (const el of els) {
-                        const txt = el.textContent.trim();
-                        if (texts.includes(txt) && el.offsetParent !== null) {
-                            el.click();
-                            return;
-                        }
-                    }
-                })()
-                """
-            )
-            await self.sleep(4)
-
-            # Use platform from URL slug as primary store identification
-            store = platform or 'unknown'
-            
-            # If URL slug didn't give us a platform, check the current page URL (fallback for click-navigated pages)
-            if store == 'unknown':
-                current_url = str(await self.page.evaluate("window.location.href"))
-                import re
-                slug_match = re.search(r'/claims/(.+?)/dp/', current_url)
-                if slug_match:
-                    slug = slug_match.group(1).lower()
-                    platform_map = {
-                        'epic': 'epic games',
-                        'gog': 'gog',
-                        'legacy': 'legacy games',
-                        'aga': 'amazon',
-                    }
-                    for part in reversed(slug.split('-')):
-                        if part in platform_map:
-                            store = platform_map[part]
-                            break
-
-            # If still unknown, try text-based detection as fallback
-            if store == 'unknown':
-                store_raw = await self.page.evaluate(
+            # Click "Get game" / "Claim" / "Complete Claim" (up to 2 steps for linked accounts)
+            for _ in range(2):
+                clicked_claim = await safe_eval(
+                    self.page,
                     """
                     (() => {
-                        const bodyText = (document.body.innerText || '').toLowerCase();
-                        const descEl = document.querySelector('[data-a-target="DescriptionItemDetails"]');
-                        const descText = descEl ? descEl.textContent.toLowerCase() : '';
-                        const allText = bodyText + ' ' + descText;
-                        
-                        const knownStores = [
-                            { keywords: ['epic games store', 'epic games launcher', 'epicgames'], name: 'epic games' },
-                            { keywords: ['gog.com', 'gog.com/redeem'], name: 'gog' },
-                            { keywords: ['legacy games'], name: 'legacy games' },
-                            { keywords: ['microsoft store'], name: 'microsoft store' },
-                            { keywords: ['xbox'], name: 'xbox' },
-                            { keywords: ['battle.net', 'blizzard'], name: 'battle.net' },
-                            { keywords: ['ubisoft connect', 'uplay', 'ubisoft'], name: 'ubisoft' },
-                            { keywords: ['ea app', 'origin'], name: 'ea app' },
-                            { keywords: ['steam'], name: 'steam' },
-                            { keywords: ['amazon games', 'amazon luna'], name: 'amazon' },
-                        ];
-                        
-                        for (const store of knownStores) {
-                            if (store.keywords.some(kw => allText.includes(kw))) {
-                                return store.name;
+                        const texts = ["get game", "claim", "complete claim", "claim code", "claim now"];
+                        const els = document.querySelectorAll('button, a');
+                        for (const el of els) {
+                            const txt = (el.textContent || '').trim().toLowerCase();
+                            if (texts.includes(txt) && el.offsetParent !== null) {
+                                el.click();
+                                return true;
                             }
                         }
-                        
-                        const match1 = allText.match(/redeem your (?:product )?code on\s+([^.\n]+)/i);
-                        if (match1 && match1[1]) return match1[1].trim();
-                        
-                        return 'unknown';
-                    })()
-                    """
-                )
-                store = str(store_raw).lower().strip() if isinstance(store_raw, str) else 'unknown'
-            
-            logger.info("External game '%s' on store: %s", title, store)
-
-            # Fast bail-out for account-linked platforms (Epic, Amazon, Luna) – no code to extract
-            store_lower = str(store).lower()
-            if any(kw in store_lower for kw in ('epic', 'amazon', 'luna')):
-                logger.info("Skipping '%s' – platform '%s' uses account linking, no code.", title, store)
-                # Save to DB so we don't revisit
-                async with async_session() as session:
-                    obj, _ = await get_or_create(
-                        session, store="prime", user=self.user or "unknown",
-                        game_id=title, title=title, url=url, status="claimed",
-                    )
-                    obj.extra = json.dumps({"external_store": store})
-                    await session.commit()
-                self.notify_games.append({"title": title, "url": url, "status": f"skipped ({store})"})
-                return
-
-            # Try to get the redemption code
-            code = await self.page.evaluate(
-                """
-                (() => {
-                    // Legacy input fields
-                    const input = document.querySelector('input[type="text"]');
-                    if (input && input.value && input.value.length > 5) return input.value;
-                    
-                    // Old data-a-target
-                    const codeEl = document.querySelector('[data-a-target="ClaimStateClaimCodeContent"]');
-                    if (codeEl) return codeEl.textContent.replace('Your code: ', '').trim();
-                    
-                    // New layout (April 2026): Find the "Claim Code" button, the code is right next to it!
-                    const btns = Array.from(document.querySelectorAll('button, a'));
-                    const claimBtn = btns.find(b => b.textContent.includes('Claim Code') || b.textContent.includes('Copy'));
-                    if (claimBtn && claimBtn.previousElementSibling) {
-                        const txt = claimBtn.previousElementSibling.textContent.trim();
-                        if (txt && txt.length > 5 && !txt.includes(' ')) return txt;
-                    }
-                    
-                    // Fallback: search for any div containing typical uppercase code structure
-                    const allDivs = document.querySelectorAll('div');
-                    for (const div of allDivs) {
-                        const txt = div.textContent.trim();
-                        if (/^[A-Z0-9-]{12,30}$/.test(txt)) return txt; // e.g. GOG / Xbox typical code formats
-                    }
-                    
-                    return null;
-                })()
-                """
-            )
-
-            if not code:
-                # Check if account linking is needed (Epic, Origin, etc.)
-                link_needed = await self.page.evaluate(
-                    """
-                    (() => {
-                        const txt = document.body.textContent.toLowerCase();
-                        if (txt.includes('link game account') || txt.includes('link account')) return true;
-                        
-                        // Check if any button has "Link " text (like "Link Epic Games account")
-                        const btns = Array.from(document.querySelectorAll('button, a'));
-                        if (btns.some(b => b.textContent.toLowerCase().includes('link ') && b.textContent.toLowerCase().includes('account'))) return true;
-                        
                         return false;
                     })()
-                    """
+                    """,
+                    timeout=5.0,
                 )
-                if link_needed:
-                    logger.warning("'%s' requires account linking for %s – skipping.", title, store)
-                    self.notify_games.append({"title": title, "url": url, "status": f"needs linking ({store})"})
-                else:
-                    logger.warning("No code found for '%s'.", title)
-                    self.notify_games.append({"title": title, "url": url, "status": "claimed (no code)"})
+                if not clicked_claim:
+                    break
+                await self.sleep(4)
 
+            # Determine platform/store
+            store = platform or "unknown"
+            if store == "unknown":
+                live_url = await safe_eval(self.page, "window.location.href", timeout=5.0)
+                for candidate_url in (url, detail_url, href, str(live_url or ""), str(self.page.url)):
+                    if not candidate_url:
+                        continue
+                    slug_match = re.search(r"/claims/(.+?)/dp/", candidate_url)
+                    if slug_match:
+                        slug = slug_match.group(1).lower()
+                        for part in reversed(slug.split("-")):
+                            if part in ("epic", "gog", "legacy", "aga", "ms", "microsoft", "ea", "origin"):
+                                store_map = {
+                                    "gog": "gog",
+                                    "epic": "epic games",
+                                    "legacy": "legacy games",
+                                    "aga": "amazon",
+                                    "ms": "microsoft",
+                                    "microsoft": "microsoft",
+                                    "ea": "ea",
+                                    "origin": "ea",
+                                }
+                                store = store_map[part]
+                                break
+                        if store != "unknown":
+                            break
+
+            if store == "unknown":
+                detected_dom_store = await safe_eval(
+                    self.page,
+                    """
+                    (() => {
+                        const txt = (document.body?.innerText || '').toLowerCase();
+                        if (txt.includes('legacy games') || txt.includes('legacygames.com')) return 'legacy games';
+                        if (txt.includes('gog.com')) return 'gog';
+                        if (txt.includes('epic games store') || txt.includes('epic games account')) return 'epic games';
+                        if (txt.includes('microsoft store') || txt.includes('redeem.microsoft.com')) return 'microsoft';
+                        if (txt.includes('amazon games app')) return 'amazon';
+                        return '';
+                    })()
+                    """,
+                    timeout=5.0,
+                )
+                if isinstance(detected_dom_store, str) and detected_dom_store:
+                    store = detected_dom_store
+
+            store_lower = str(store).lower()
+            if any(kw in store_lower for kw in ("epic", "amazon", "luna")):
+                logger.info("✓ [bold green]Claimed external linked game:[/bold green] '%s' (%s)", title, store)
                 async with async_session() as session:
                     obj, _ = await get_or_create(
-                        session, store="prime", user=self.user or "unknown",
+                        session, store="prime", user=user_key,
                         game_id=title, title=title, url=url, status="claimed",
                     )
+                    obj.status = "claimed"
+                    obj.extra = json.dumps({"external_store": store})
                     await session.commit()
+                self.notify_games.append({"title": title, "url": url, "status": "claimed"})
                 return
 
-            logger.info("Code for '%s': %s", title, code)
+            # Scoped code extraction (avoid scanning every div on the page)
+            code = await safe_eval(
+                self.page,
+                """
+                (() => {
+                    // Check explicit input field
+                    const inputs = document.querySelectorAll('input[type="text"], input[readonly]');
+                    for (const inp of inputs) {
+                        const val = (inp.value || '').trim();
+                        if (val.length >= 8 && /^[A-Z0-9-]{8,35}$/i.test(val)) return val;
+                    }
 
-            # Save to DB
-            async with async_session() as session:
-                obj, _ = await get_or_create(
-                    session, store="prime", user=self.user or "unknown",
-                    game_id=title, title=title, url=url, status="claimed", code=code,
-                )
-                obj.code = code
-                obj.extra = json.dumps({"external_store": store})
-                await session.commit()
+                    // Check explicit ClaimCode data target
+                    const codeEl = document.querySelector('[data-a-target*="ClaimCode"], [data-a-target*="claim-code"], .claim-code');
+                    if (codeEl) {
+                        const t = (codeEl.textContent || '').replace('Your code: ', '').trim();
+                        if (t.length >= 8) return t;
+                    }
 
-            _save_to_json(title, code=code, store=store, url=url, status="claimed")
+                    // Check element immediately next to Copy / Claim Code button
+                    const btns = Array.from(document.querySelectorAll('button, a'));
+                    const copyBtn = btns.find(b => {
+                        const t = (b.textContent || '').toLowerCase();
+                        return t.includes('copy') || t.includes('claim code');
+                    });
+                    if (copyBtn && copyBtn.previousElementSibling) {
+                        const txt = copyBtn.previousElementSibling.textContent.trim();
+                        if (txt.length >= 8 && !txt.includes(' ')) return txt;
+                    }
 
-            # External or GOG code: log and save
-            redeem_urls = {
-                "gog": "https://www.gog.com/redeem",
-                "microsoft store": "https://account.microsoft.com/billing/redeem",
-                "xbox": "https://account.microsoft.com/billing/redeem",
-                "legacy games": "https://www.legacygames.com/primedeal",
-            }
-            redeem_url = redeem_urls.get(store, "")
-            if redeem_url:
-                logger.info("Redeem '%s' at: %s (code: %s)", title, redeem_url, code)
+                    return null;
+                })()
+                """,
+                timeout=10.0,
+            )
+
+            if isinstance(code, str) and code.strip():
+                code = code.strip()
+                if store == "unknown":
+                    if len(code) == 18 and code.isalnum():
+                        store = "gog"
+                    elif re.match(r"^[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}$", code, re.I):
+                        store = "legacy games"
+                    elif re.match(r"^[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}$", code, re.I):
+                        store = "microsoft"
+
+                logger.info("✓ [bold green]Retrieved code for '%s':[/bold green] %s (%s)", title, code, store)
+                async with async_session() as session:
+                    obj, _ = await get_or_create(
+                        session, store="prime", user=user_key,
+                        game_id=title, title=title, url=url, status="claimed", code=code,
+                    )
+                    obj.status = "claimed"
+                    obj.code = code
+                    obj.extra = json.dumps({"external_store": store})
+                    await session.commit()
+
+                if "gog" in str(store).lower():
+                    self.notify_games.append({"title": title, "url": f"https://www.gog.com/redeem/{code}", "status": f"code: {code} (GOG, pending auto-redeem)"})
+                else:
+                    self.notify_games.append({"title": title, "url": url, "status": f"code: {code} ({store})"})
+                await self.take_screenshot(f"prime_{filenamify(title)}")
             else:
-                logger.info("Redeem '%s' manually on %s (code: %s)", title, store, code)
-
-            # For GOG codes, we'll let GOGClaimer redeem them retroactively using the correct profile!
-            if "gog" in str(store).lower():
-                self.notify_games.append({"title": title, "url": f"https://www.gog.com/redeem/{code}", "status": f"code: {code} (GOG, pending auto-redeem)"})
-            else:
-                self.notify_games.append({"title": title, "url": url, "status": f"code: {code} ({store})"})
-
-            await self.take_screenshot(f"prime_{filenamify(title)}")
+                logger.warning("No code found for external game '%s'.", title)
+                self.notify_games.append({"title": title, "url": url, "status": "failed"})
 
         except Exception:
             logger.exception("Failed to claim external '%s'", title)
             self.notify_games.append({"title": title, "url": url, "status": "failed"})
         finally:
-            # Navigate back to claims page for next game
-            await self.page.get(URL_CLAIM)
-            await self.sleep(3)
-            game_tab = await self.page.find('button[data-type="Game"]', timeout=5)
-            if game_tab:
-                await game_tab.click()
-                await self.sleep(2)
+            # Navigate back to claims page and re-scroll to stabilize the card list for subsequent external games
+            try:
+                await self.page.get(URL_CLAIM)
+                await self.sleep(3)
+                game_tab = await self.page.find('button[data-type="Game"]', timeout=5)
+                if game_tab:
+                    await game_tab.click()
+                    await self.sleep(2)
+                await self._scroll_until_stable()
+            except Exception as e:
+                logger.debug("Failed to re-scroll claims page after external game: %s", e)
 
 
-
-async def claim_prime() -> dict:
+async def claim_prime(manual_login: bool = False) -> dict:
     """Convenience entry point."""
-    claimer = PrimeGamingClaimer()
+    claimer = PrimeGamingClaimer(manual_login=manual_login)
     await claimer.run()
     return {"store": "Prime Gaming", "user": claimer.user, "games": claimer.notify_games}

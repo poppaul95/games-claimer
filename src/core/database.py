@@ -67,9 +67,27 @@ class ClaimedGame(Base):
 # ---------------------------------------------------------------------------
 
 async def init_db() -> None:
-    """Create all tables if they don't exist yet."""
+    """Create all tables if they don't exist yet and run user-key migrations."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+
+    # User key migration (C2): migrate legacy display names to stable email keys
+    try:
+        from sqlalchemy import text
+        async with async_session() as session:
+            if cfg.eg_email:
+                await session.execute(
+                    text("UPDATE claimed_games SET user = :email WHERE store = 'epic' AND user != :email"),
+                    {"email": cfg.eg_email},
+                )
+            if cfg.pg_email:
+                await session.execute(
+                    text("UPDATE claimed_games SET user = :email WHERE store = 'prime' AND user != :email"),
+                    {"email": cfg.pg_email},
+                )
+            await session.commit()
+    except Exception as e:
+        print(f"Warning: user key migration skipped: {e}")
 
 
 async def get_or_create(
@@ -108,3 +126,116 @@ async def get_or_create(
     session.add(obj)
     await session.flush()
     return obj, True
+
+
+async def export_legacy_jsons() -> None:
+    """Export all claimed games from the SQLite database to legacy JSON files.
+    
+    This writes epic-games.json, gog.json, and prime-gaming.json in the
+    original lowdb-like format:
+    {
+      "data": {
+        "user_email": {
+          "game_id": {
+            "title": "...",
+            "time": "...",
+            "url": "...",
+            "status": "...",
+            "store": "...",
+            "code": "..." (optional)
+          }
+        }
+      }
+    }
+    """
+    import json
+    from pathlib import Path
+    from sqlalchemy import select
+    from src.core.database import async_session, ClaimedGame
+    from src.core.config import cfg
+    
+    # Map database stores to legacy JSON file names and default display names
+    store_configs = {
+        "epic": {
+            "file": "epic-games.json",
+            "display_name": "Epic Games"
+        },
+        "gog": {
+            "file": "gog.json",
+            "display_name": "GOG"
+        },
+        "prime": {
+            "file": "prime-gaming.json",
+            "display_name": "Prime Gaming"
+        },
+        "steam": {
+            "file": "steam-games.json",
+            "display_name": "Steam"
+        }
+    }
+    
+    async with async_session() as session:
+        stmt = select(ClaimedGame)
+        result = await session.execute(stmt)
+        games = result.scalars().all()
+        
+    # Group games by store
+    grouped_by_store = {}
+    for g in games:
+        store_key = g.store
+        if store_key not in grouped_by_store:
+            grouped_by_store[store_key] = []
+        grouped_by_store[store_key].append(g)
+        
+    for store_key, config in store_configs.items():
+        store_games = grouped_by_store.get(store_key, [])
+        
+        # Build structure: { "data": { "user": { "game_id": { ... } } } }
+        data = {}
+        for g in store_games:
+            usr = g.user or "unknown"
+            if usr not in data:
+                data[usr] = {}
+                
+            # Determine the display store name (for prime external stores)
+            display_store = config["display_name"]
+            if store_key == "prime" and g.extra:
+                try:
+                    extra_data = json.loads(g.extra)
+                    ext_store = extra_data.get("external_store")
+                    if ext_store:
+                        # Clean up / capitalize (e.g. gog -> GOG, legacy games -> Legacy Games)
+                        if ext_store.lower() == "gog":
+                            display_store = "GOG"
+                        elif ext_store.lower() == "legacy" or ext_store.lower() == "legacy games":
+                            display_store = "Legacy Games"
+                        else:
+                            display_store = ext_store.title()
+                except Exception:
+                    pass
+            
+            # Use game_id or fallback to title slug
+            game_id = g.game_id or g.title
+            
+            game_entry = {
+                "title": g.title,
+                "time": g.created_at.isoformat() if g.created_at else datetime.now(timezone.utc).isoformat(),
+                "url": g.url,
+                "status": g.status,
+                "store": display_store
+            }
+            if g.code:
+                game_entry["code"] = g.code
+                
+            data[usr][game_id] = game_entry
+            
+        out = {"data": data}
+        
+        out_file = Path(cfg._data_dir) / config["file"]
+        try:
+            with open(out_file, "w", encoding="utf-8") as f:
+                json.dump(out, f, indent=4, ensure_ascii=False)
+        except Exception as e:
+            # We don't want to crash everything if one JSON fails to write
+            print(f"Failed to export legacy JSON {config['file']}: {e}")
+

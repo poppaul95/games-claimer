@@ -10,9 +10,10 @@ from datetime import datetime, timezone
 import httpx
 import nodriver as uc
 import pyotp
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
-from src.core.claimer import BaseClaimer, now_str
+from src.core.claimer import BaseClaimer, now_str, filenamify
+from src.core.browser_utils import safe_eval, dismiss_blockers, click_by_text, frame_eval, wait_until
 from src.core.config import cfg
 from src.core.database import async_session, get_or_create
 from src.core.notifier import notify, format_game_list
@@ -29,13 +30,23 @@ URL_LOGIN = (
 )
 
 
+class RetryableClaimError(Exception):
+    """Raised for transient errors (e.g. 5xx, mid-flow redirects) to trigger tenacity retry."""
+    pass
+
+
 class EpicGamesClaimer(BaseClaimer):
     store_name = "epic"
 
     async def run(self) -> None:
         """Main entry point: detect free games and claim them."""
         logger.debug("Starting Epic Games claiming flow")
+        fallback_user = cfg.eg_email or self.get_fallback_user()
+        self.user = fallback_user
+
         try:
+            await self.clear_login_issue(fallback_user)
+
             # Epic REQUIRES a visible browser window (headful mode).
             # Running headless triggers captcha challenges from their anti-bot system.
             # GPU flags are needed so that WebGL reports a real GPU, not a software renderer.
@@ -46,7 +57,7 @@ class EpicGamesClaimer(BaseClaimer):
                     "--enable-unsafe-webgpu",    # Enable WebGPU hardware acceleration
                 ],
             )
-            # Set cookies to bypass age gates and cookie consent popups
+            # Set cookies via CDP Network domain to bypass age gates and cookie consent popups
             await self._set_cookies()
             await self.page.get(URL_CLAIM)
             await self.sleep(3)
@@ -54,17 +65,20 @@ class EpicGamesClaimer(BaseClaimer):
             # Step 1: Make sure we are logged in
             await self._ensure_logged_in()
 
+            if self.user:
+                await self.clear_login_issue(self.user)
+
             # Step 2: Find which games are currently free
             free_games = await self._detect_free_games()
             if not free_games:
                 logger.info("No free games found to claim.")
                 return
-                
+
             links = []
             for game in free_games:
                 url = game["url"]
                 title = game["title"]
-                
+
                 # Clean up title if API missed it (DOM fallback)
                 if title == "Unknown":
                     game_id = url.rstrip('/').split('/')[-1]
@@ -72,26 +86,29 @@ class EpicGamesClaimer(BaseClaimer):
                     title = re.sub(r' [0-9a-fA-F]{6}$', '', title)
                     title = title.title()
                     game["title"] = title
-                
+
                 links.append(f"  • [bold cyan]{game['title']}[/bold cyan] 🔗 {url}")
 
-            if free_games:
-                logger.info("🎮 [bold magenta]Found %d free game(s) to claim:[/bold magenta]\n%s", len(free_games), "\n".join(links))
+            logger.info(
+                "🎮 [bold magenta]Found %d free game(s) to claim:[/bold magenta]\n%s",
+                len(free_games),
+                "\n".join(links),
+            )
 
-            # --- Claim each game ---
+            # --- Claim each game with individual isolation ---
             for game in free_games:
-                await self._claim_game(game["url"])
+                try:
+                    await self._claim_game(game)
+                except Exception as exc:
+                    logger.exception("Failed to claim '%s': %s", game.get("title"), exc)
 
         except Exception as exc:
-            logger.exception("Fatal error")
+            logger.exception("Fatal error in Epic claimer")
+            await self.report_login_issue(self.user or fallback_user, str(exc))
             if cfg.notify_errors:
                 await notify(f"epic-games failed: {exc}")
         finally:
-            # We DO NOT notify individually here anymore - we just return it to the orchestrator
-            # (Exception: We still keep error notifications inside logic if needed, but summary is deferred)
             logger.info("Epic Games claimer finished.")
-
-            # Always close the browser when done
             await self.close_browser()
 
     # ------------------------------------------------------------------
@@ -99,65 +116,113 @@ class EpicGamesClaimer(BaseClaimer):
     # ------------------------------------------------------------------
 
     async def _set_cookies(self) -> None:
-        """Pre-set cookies to skip the cookie consent popup and age verification dialogs."""
-        if self.page:
-            await self.page.evaluate(
-                """
-                // Cookie consent: pretend we already accepted cookies 5 days ago
-                document.cookie = "OptanonAlertBoxClosed=" + new Date(Date.now() - 5*24*60*60*1000).toISOString() + "; domain=.epicgames.com; path=/";
-                // Age gate: set all age ratings to max so no "are you 18+?" popup appears
-                document.cookie = "HasAcceptedAgeGates=USK:9007199254740991,general:18,EPIC SUGGESTED RATING:18; domain=store.epicgames.com; path=/";
-                """
-            )
+        """Pre-set cookies via CDP to skip cookie consent popup and age verification dialogs."""
+        await self.set_cookies([
+            {
+                "name": "OptanonAlertBoxClosed",
+                "value": datetime.now(timezone.utc).isoformat(),
+                "domain": ".epicgames.com",
+                "path": "/",
+                "secure": True,
+            },
+            {
+                "name": "HasAcceptedAgeGates",
+                "value": "USK:9007199254740991,general:18,EPIC SUGGESTED RATING:18",
+                "domain": "store.epicgames.com",
+                "path": "/",
+                "secure": True,
+            },
+        ])
 
     # ------------------------------------------------------------------
     # Login
     # ------------------------------------------------------------------
 
-    async def _ensure_logged_in(self) -> None:
-        """Check if we're logged into Epic. If not, try automatic login or VNC fallback."""
-        
-        # Navigate to Epic Store frontend to initialize cookies/session natively
-        await self.page.get("https://store.epicgames.com/")
-        await self.sleep(5)  # Give the SPA + web components time to hydrate
-
-        async def _is_logged_in() -> bool:
-            """Check login via multiple DOM signals (egs-navigation attribute can be unreliable)."""
-            return await self.page.evaluate(
+    async def _wait_for_cloudflare(self, timeout: float = 20.0) -> None:
+        """Wait for Cloudflare Turnstile ('Just a moment...' / 'One more step') to clear."""
+        import time
+        start = time.monotonic()
+        while (time.monotonic() - start) < timeout:
+            await self.sleep(2)
+            state = await safe_eval(
+                self.page,
                 """
                 (() => {
-                    // Signal 1: egs-navigation web component attribute (legacy, may not work)
-                    const nav = document.querySelector('egs-navigation');
-                    if (nav && nav.getAttribute('isloggedin') === 'true') return true;
-
-                    // Signal 2: Wishlist / Cart links only visible when logged in
-                    const links = document.querySelectorAll('a');
-                    for (const a of links) {
-                        const href = (a.getAttribute('href') || '').toLowerCase();
-                        if (href.includes('/wishlist') || href.includes('/cart')) return true;
+                    const t = (document.title || '').toLowerCase();
+                    const b = (document.body?.innerText || '').toLowerCase();
+                    if (!t && !b) return 'loading';
+                    if (t.includes('just a moment') || b.includes('one more step') || b.includes('complete a security check')) {
+                        return 'challenge';
                     }
-
-                    // Signal 3: User avatar icon present (logged-in navbar shows avatar, not "Sign In")
-                    const signInBtn = document.querySelector('a[href*="/login"], button');
-                    const allText = document.body?.innerText || '';
-                    // If "Sign in" text is prominent in the nav area, we're NOT logged in
-                    const navText = (nav?.shadowRoot?.innerHTML || nav?.innerHTML || '').toLowerCase();
-                    if (navText.includes('sign in') || navText.includes('sign_in')) return false;
-
-                    // Signal 4: Check for avatar element in the navigation
-                    if (nav?.shadowRoot) {
-                        const avatar = nav.shadowRoot.querySelector('img[alt*="avatar"], [class*="avatar"], [class*="user"]');
-                        if (avatar) return true;
-                    }
-
-                    return false;
+                    return 'ready';
                 })()
-                """
+                """,
+                timeout=5.0,
             )
+            if state == "ready":
+                return
+
+    async def _ensure_logged_in(self) -> None:
+        """Check if we're logged into Epic. If not, try automatic login or VNC fallback."""
+        await self.page.get("https://store.epicgames.com/")
+        await self._wait_for_cloudflare()
+
+        async def _is_logged_in() -> bool:
+            """Check login via authoritative DOM attributes, avatar shadow root, and CDP session cookies."""
+            # 1. Check DOM signals first (if egs-navigation explicitly says isloggedin='false', we are not logged in)
+            dom_status = await safe_eval(
+                self.page,
+                """
+                (() => {
+                    const nav = document.querySelector('egs-navigation');
+                    if (nav) {
+                        const isLogged = nav.getAttribute('isloggedin');
+                        if (isLogged === 'true') return 'true';
+                        if (isLogged === 'false') return 'false';
+
+                        // Check inside shadowRoot for avatar vs sign-in
+                        const root = nav.shadowRoot;
+                        if (root) {
+                            const avatar = root.querySelector('img[alt*="avatar"], [class*="avatar"], [class*="user"]');
+                            if (avatar) return 'true';
+                            const text = (root.innerHTML || '').toLowerCase();
+                            if (text.includes('sign in') || text.includes('sign_in')) return 'false';
+                        }
+                    }
+
+                    // Top-level document avatar check
+                    const avatar = document.querySelector('[data-testid="avatar"], .user-avatar, img[alt*="Avatar"]');
+                    if (avatar) return 'true';
+
+                    // If a prominent sign in link is found in header, we are not logged in
+                    const signIn = document.querySelector('a[href*="/id/login"], a[href*="/login"]');
+                    if (signIn && signIn.offsetParent !== null) return 'false';
+
+                    return 'unknown';
+                })()
+                """,
+                timeout=10.0,
+            )
+            if dom_status == "true":
+                return True
+            if dom_status == "false":
+                return False
+
+            # 2. Fallback to store-specific session cookies when egs-navigation isn't rendered
+            try:
+                cookies = await self.page.send(uc.cdp.network.get_cookies(urls=["https://store.epicgames.com"]))
+                cookie_names = {c.name for c in cookies}
+                if "EPIC_BEARER_TOKEN" in cookie_names or "EPIC_EG1" in cookie_names or "EPIC_SESSION_AP" in cookie_names:
+                    return True
+            except Exception:
+                pass
+
+            return False
 
         async def _get_display_name() -> str:
-            """Try to extract the display name from the navigation component."""
-            return await self.page.evaluate(
+            """Extract display name from navigation component for logging."""
+            val = await safe_eval(
+                self.page,
                 """
                 (() => {
                     const nav = document.querySelector('egs-navigation');
@@ -167,162 +232,225 @@ class EpicGamesClaimer(BaseClaimer):
                     }
                     return '';
                 })()
-                """
-            ) or ""
+                """,
+                timeout=5.0,
+            )
+            return val.strip() if isinstance(val, str) else ""
 
-        # Retry a few times — the web component loads asynchronously
         for _ in range(3):
             if await _is_logged_in():
-                self.user = await _get_display_name() or cfg.eg_email or "EpicUser"
-                self.log_signed_in()
+                disp = await _get_display_name()
+                self.user = cfg.eg_email or disp or "EpicUser"
+                self.log_signed_in(disp or self.user)
                 return
             await self.sleep(2)
 
-        # Read credentials from the .env file
         email, password = cfg.eg_email, cfg.eg_password
-        
-        # No credentials provided — let the user log in manually through VNC
-        if not email or not password:
-            logger.warning("EG_EMAIL missing. Proceeding to login page for manual VNC login...")
+
+        if self.manual_login or not email or not password:
+            if self.manual_login:
+                logger.info("Manual login mode active. Navigating directly to Epic login page for VNC login...")
+            else:
+                logger.warning("EG_EMAIL / EG_PASSWORD missing. Proceeding to login page for manual VNC login...")
             await self._navigate_organically_to_login()
             logged_in = await self._wait_for_vnc_login(_is_logged_in)
             if not logged_in:
                 logger.warning("VNC login timed out – skipping.")
                 return
-            
-            self.user = await _get_display_name() or cfg.eg_email or "EpicUser"
-            self.log_signed_in()
+
+            disp = await _get_display_name()
+            self.user = cfg.eg_email or disp or "EpicUser"
+            self.log_signed_in(disp or self.user)
             return
 
         # Automated stealth login loop
         for attempt in range(3):
             logger.warning("Not signed in – attempting automated login (attempt %d/3)…", attempt + 1)
-            
             if attempt > 0:
                 await self.page.get("https://store.epicgames.com/")
                 await self.sleep(3)
-                
+
             await self._navigate_organically_to_login()
             await self.sleep(3)
-            
             await self._do_stealth_login()
-            
-            # Wait loop to detect auth completion or interstitial
+
             for wait_sec in range(120):
-                # We know auth is complete when Epic redirects us back to the store domain.
-                # Checking for "login not in url" was fragile because CAPTCHAs use /id/challenge.
-                if "store.epicgames.com" in self.page.url:
+                cur_url = str(await safe_eval(self.page, "window.location.href", timeout=5.0) or self.page.url or "")
+                if cur_url.startswith("https://store.epicgames.com"):
                     break
-                    
-                if "login/review" in self.page.url:
+
+                if "switch-account" in cur_url:
+                    clicked_acc = await safe_eval(
+                        self.page,
+                        """
+                        (() => {
+                            const acc = document.querySelector('[id^="account-"][role="button"]');
+                            if (acc) { acc.click(); return true; }
+                            return false;
+                        })()
+                        """,
+                        timeout=5.0,
+                    )
+                    if clicked_acc:
+                        logger.info("Confirmed saved Epic account on switch-account screen.")
+                        await self.sleep(4)
+                        continue
+
+                if "login/review" in cur_url:
                     logger.info("Account review interstitial detected, auto-confirming...")
                     try:
-                        clicked_yes = await self.page.evaluate('''
+                        await safe_eval(
+                            self.page,
+                            """
                             (() => {
                                 const btns = [...document.querySelectorAll('button')];
                                 const btn = btns.find(b => b.innerText && b.innerText.toLowerCase().includes('yes, continue'));
                                 if (btn) { btn.click(); return true; }
                                 return false;
                             })()
-                        ''')
-                        if clicked_yes:
-                            logger.info("Auto-clicked 'Yes, continue'")
-                            await self.sleep(3)
+                            """,
+                            timeout=5.0,
+                        )
+                        await self.sleep(3)
                     except Exception:
                         pass
-                    
-                # Check for "Maybe later" 2FA setup interstitial directly via DOM
+
                 try:
-                    clicked_maybe = await self.page.evaluate('''
+                    await safe_eval(
+                        self.page,
+                        """
                         (() => {
                             const btns = [...document.querySelectorAll('button')];
                             const btn = btns.find(b => b.innerText && b.innerText.toLowerCase().includes('maybe later'));
                             if (btn) { btn.click(); return true; }
                             return false;
                         })()
-                    ''')
-                    if clicked_maybe:
-                        logger.info("Auto-clicked 'Maybe later' on 2FA setup screen.")
-                        await self.sleep(2)
+                        """,
+                        timeout=5.0,
+                    )
                 except Exception:
                     pass
-                
+
                 if wait_sec == 3:
                     logger.warning("Waiting for login to finish. If Captcha appeared, solve it via VNC! (2 min limit)")
                 await self.sleep(1)
 
-            # verify success
             await self.page.get(URL_CLAIM)
             await self.sleep(3)
             if await _is_logged_in():
-                self.user = await _get_display_name() or cfg.eg_email or "EpicUser"
-                self.log_signed_in()
+                disp = await _get_display_name()
+                self.user = cfg.eg_email or disp or "EpicUser"
+                self.log_signed_in(disp or self.user)
                 return
-        
-        logger.warning("Automated login failed after 3 attempts.")
+
+        logger.warning("Automated login failed after 3 attempts. Falling back to VNC manual login...")
+        await self._navigate_organically_to_login()
+        logged_in = await self._wait_for_vnc_login(_is_logged_in)
+        if not logged_in:
+            logger.warning("VNC login timed out – skipping.")
+            raise RuntimeError("Automated login and VNC fallback failed.")
+
+        disp = await _get_display_name()
+        self.user = cfg.eg_email or disp or "EpicUser"
+        self.log_signed_in(disp or self.user)
 
     async def _navigate_organically_to_login(self) -> None:
         """Navigates to the login page mimicking a click from the store, preserving Referer headers."""
         try:
-            # Emulate clicking the "Sign In" link by setting location.href inside the existing page context
             await self.page.evaluate(f"window.location.href = '{URL_LOGIN}'")
         except Exception:
             await self.page.get(URL_LOGIN)
 
     async def _do_stealth_login(self) -> None:
-        """Fill in email and password using browser-native methods.
-        
-        Uses real keyboard input (CDP events) instead of JavaScript injection,
-        which makes the login look more human-like to anti-bot systems.
-        """
+        """Fill in email and password using browser-native methods, or confirm saved account."""
+        await self._wait_for_cloudflare()
+
+        # Check if Epic redirected to the "Welcome back / Confirm Your Account" account switcher
+        for _ in range(5):
+            clicked_saved = await safe_eval(
+                self.page,
+                """
+                (() => {
+                    const acc = document.querySelector('[id^="account-"][role="button"]');
+                    if (acc) { acc.click(); return acc.getAttribute('aria-label') || acc.id; }
+                    return null;
+                })()
+                """,
+                timeout=5.0,
+            )
+            if clicked_saved:
+                logger.info("Clicked saved Epic account '%s' on account switcher.", clicked_saved)
+                await self.sleep(4)
+                return
+            has_email = await safe_eval(self.page, "!!document.querySelector('#email')", timeout=3.0)
+            if has_email:
+                break
+            await self.sleep(1)
+
         email = cfg.eg_email.strip() if cfg.eg_email else ""
         password = cfg.eg_password.strip() if cfg.eg_password else ""
 
         email_input = await self.page.find("#email", timeout=10)
         if email_input:
-            # Click FIRST to trigger Chrome's internal credential manager autofill, then wait for it
             await email_input.click()
             await self.sleep(1.5)
-            
-            # Check if autofill already did our job flawlessly
-            current_val = await self.page.evaluate('document.querySelector("#email")?.value')
+
+            current_val = await safe_eval(self.page, 'document.querySelector("#email")?.value', timeout=5.0)
             if not current_val or current_val.lower() != email.lower():
-                logger.debug("Email autofill missing or incorrect. Typing manually...")
                 if current_val:
                     await email_input.clear_input()
                     await self.sleep(0.5)
                 await email_input.click()
                 await email_input.send_keys(email)
                 await self.sleep(0.5)
-            else:
-                logger.debug("Email autofill succeeded.")
 
             continue_btn = await self.page.find("#continue", timeout=5)
             if continue_btn:
                 await continue_btn.click()
-                logger.debug("Clicked continue, waiting for CSS slide animation...")
-                await self.sleep(3.0)  # Wait for CSS slide transition completely
+                await self.sleep(3.0)
 
-        password_input = await self.page.find("#password", timeout=10)
+        password_input = await self.page.find("#password", timeout=15)
         if password_input:
-            await password_input.click()
-            await self.sleep(1.0)
-            
-            current_val = await self.page.evaluate('document.querySelector("#password")?.value')
-            if not current_val or current_val != password:
-                logger.debug("Password autofill missing or incorrect. Typing manually...")
-                if current_val:
+            for fill_attempt in range(5):
+                await password_input.click()
+                await self.sleep(1.0)
+
+                current_val = await safe_eval(self.page, 'document.querySelector("#password")?.value', timeout=5.0)
+                if current_val and current_val == password:
+                    break
+
+                try:
                     await password_input.clear_input()
-                    await self.sleep(0.5)
+                except Exception:
+                    pass
+                await self.sleep(0.5)
                 await password_input.click()
                 await password_input.send_keys(password)
-                await self.sleep(0.5)
-            else:
-                logger.debug("Password autofill succeeded.")
+                await self.sleep(1.0)
 
-        # Check 'Remember Me' natively BEFORE submitting
+                current_val = await safe_eval(self.page, 'document.querySelector("#password")?.value', timeout=5.0)
+                if current_val and current_val == password:
+                    break
+            else:
+                await safe_eval(
+                    self.page,
+                    f"""
+                    (() => {{
+                        const el = document.querySelector("#password");
+                        if (el) {{
+                            el.focus();
+                            el.value = {json.dumps(password)};
+                            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                        }}
+                    }})()
+                    """,
+                    timeout=5.0,
+                )
+                await self.sleep(0.5)
+
         try:
-            is_checked = await self.page.evaluate('document.querySelector("#rememberMe")?.checked')
+            is_checked = await safe_eval(self.page, 'document.querySelector("#rememberMe")?.checked', timeout=5.0)
             if not is_checked:
                 remember_label = await self.page.find("label[for='rememberMe']", timeout=2)
                 if remember_label:
@@ -330,14 +458,18 @@ class EpicGamesClaimer(BaseClaimer):
                     await self.sleep(0.5)
         except Exception:
             pass
-            
-        sign_in_btn = await self.page.find("#sign-in", timeout=5)
-        if sign_in_btn:
-            await sign_in_btn.click()
-            await self.sleep(3)
+
+        final_pass_len = await safe_eval(self.page, 'document.querySelector("#password")?.value?.length || 0', timeout=5.0)
+        if password and final_pass_len == 0:
+            logger.error("Password field is still empty right before sign-in! Aborting click to avoid premature submit.")
+        else:
+            sign_in_btn = await self.page.find("#sign-in", timeout=5)
+            if sign_in_btn:
+                await self.sleep(0.5)
+                await sign_in_btn.click()
+                await self.sleep(3)
 
         if cfg.eg_otpkey:
-            # Handle MFA natively
             await self.sleep(3)
             try:
                 otp_input = await self.page.find('input[name="code-input-0"]', timeout=5)
@@ -353,7 +485,7 @@ class EpicGamesClaimer(BaseClaimer):
                         await submit.click()
                         await self.sleep(3)
             except Exception:
-                pass  # No MFA prompt
+                pass
 
     # ------------------------------------------------------------------
     # Detect free games
@@ -373,12 +505,7 @@ class EpicGamesClaimer(BaseClaimer):
         return await self._detect_free_games_dom()
 
     async def _detect_free_games_api(self) -> list[dict]:
-        """Query Epic's public API to find which games are currently 100% off (free).
-
-        This is the most reliable method because it doesn't depend on the page layout.
-        The API returns a list of all promotional offers, and we filter for ones that
-        are active right now with a 100% discount (discountPercentage == 0).
-        """
+        """Query Epic's public API to find which games are currently 100% off (free)."""
         try:
             async with httpx.AsyncClient(timeout=15) as client:
                 resp = await client.get(self._PROMO_API)
@@ -390,7 +517,6 @@ class EpicGamesClaimer(BaseClaimer):
             free_games: list[dict] = []
 
             for el in elements:
-                # Must have active promotionalOffers (not just upcoming)
                 promos = el.get("promotions")
                 if not promos:
                     continue
@@ -398,7 +524,6 @@ class EpicGamesClaimer(BaseClaimer):
                 if not offers:
                     continue
 
-                # Check each promotional offer for an active 100%-off (free) deal
                 is_free_now = False
                 for group in offers:
                     for offer in group.get("promotionalOffers", []):
@@ -406,24 +531,33 @@ class EpicGamesClaimer(BaseClaimer):
                         start = offer.get("startDate", "")
                         end = offer.get("endDate", "")
                         if discount is not None and discount == 0:
-                            # discountPercentage == 0 means 100% off (free)
                             try:
                                 start_dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
                                 end_dt = datetime.fromisoformat(end.replace("Z", "+00:00"))
                                 if start_dt <= now <= end_dt:
                                     is_free_now = True
                             except (ValueError, TypeError):
-                                # If dates are unparseable, trust the discount
                                 is_free_now = True
 
                 if not is_free_now:
                     continue
 
-                # Build the store URL from available slug fields
                 url = self._build_game_url(el)
                 if url and not any(g["url"] == url for g in free_games):
                     title = el.get("title", "Unknown")
-                    free_games.append({"url": url, "title": title})
+                    namespace = el.get("namespace")
+                    offer_id = el.get("id")
+                    purchase_url = None
+                    if namespace and offer_id:
+                        purchase_url = f"https://store.epicgames.com/purchase?offers=1-{namespace}-{offer_id}"
+
+                    free_games.append({
+                        "url": url,
+                        "title": title,
+                        "namespace": namespace,
+                        "offer_id": offer_id,
+                        "purchase_url": purchase_url,
+                    })
 
             return free_games
         except Exception:
@@ -432,15 +566,9 @@ class EpicGamesClaimer(BaseClaimer):
 
     @staticmethod
     def _build_game_url(element: dict) -> str | None:
-        """Build a store URL from an API element's slug fields.
-
-        Priority (matches original JS logic):
-          1. offerMappings[0].pageSlug  (most specific)
-          2. catalogNs.mappings[0].pageSlug
-          3. productSlug
-          4. urlSlug (last resort, sometimes incorrect)
-        """
-        base = "https://store.epicgames.com/en-US/p/"
+        """Build store URL from slug fields. Handles /bundles/ for BUNDLE offers."""
+        offer_type = str(element.get("offerType") or "").upper()
+        base = "https://store.epicgames.com/en-US/bundles/" if offer_type == "BUNDLE" else "https://store.epicgames.com/en-US/p/"
 
         # 1. offerMappings
         offer_mappings = element.get("offerMappings") or []
@@ -469,751 +597,375 @@ class EpicGamesClaimer(BaseClaimer):
         return None
 
     async def _detect_free_games_dom(self) -> list[dict]:
-        """Fallback: scrape the free-games page DOM for free game links."""
+        """Fallback: scrape free-games page DOM strictly for 'Free Now' offers."""
         await self.sleep(3)
-        raw = await self.page.evaluate(
+        raw = await safe_eval(
+            self.page,
             """
             (() => {
                 const results = [];
-                // Strategy 1: cards with "Free Now" status text
+                // Look for cards whose text strictly includes 'Free Now' (ignore upcoming 'Free Jan 12' or 'Coming Soon')
                 document.querySelectorAll('a[href*="/p/"], a[href*="/bundles/"]').forEach(a => {
-                    const text = a.textContent || '';
-                    if (text.includes('Free Now') || text.includes('Free')) {
+                    const text = (a.textContent || '').replace(/\\s+/g, ' ');
+                    if (/Free\\s+Now/i.test(text) && !/Coming\\s+Soon/i.test(text)) {
                         const href = a.getAttribute('href');
                         if (href && !results.includes(href)) results.push(href);
                     }
                 });
-                // Strategy 2: offer cards with free-game data attributes
-                document.querySelectorAll('[data-testid="offer-card"]').forEach(card => {
-                    const link = card.closest('a') || card.querySelector('a');
-                    const price = card.textContent || '';
-                    if (link && (price.includes('Free Now') || price.includes('Free'))) {
-                        const href = link.getAttribute('href');
-                        if (href && !results.includes(href)) results.push(href);
-                    }
-                });
-                // Ensure full URLs
                 return results.map(h => {
                     if (typeof h !== 'string') return null;
                     return h.startsWith('http') ? h : 'https://store.epicgames.com' + h;
                 }).filter(Boolean);
             })()
-            """
+            """,
+            timeout=15.0,
         )
-        # Defensive: ensure we only have strings
+
         if not raw or not isinstance(raw, list):
             return []
-        
+
         free_games = []
         for u in raw:
             if isinstance(u, str):
-                free_games.append({"url": u, "title": "Unknown"})
+                free_games.append({"url": u, "title": "Unknown", "purchase_url": None})
         return free_games
 
     # ------------------------------------------------------------------
     # Claim a single game
     # ------------------------------------------------------------------
 
-    # Retry up to 2 times with exponential backoff if claiming fails
-    @retry(stop=stop_after_attempt(2), wait=wait_exponential(min=3, max=15), reraise=True)
-    async def _claim_game(self, url: str) -> None:
-        """Claim a single free game by navigating to its page and clicking through the purchase flow."""
-        # Extract the game identifier from the URL (e.g. "fortnite" from ".../p/fortnite")
-        game_id = url.rstrip("/").split("/")[-1]
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(min=3, max=15),
+        retry=retry_if_exception_type(RetryableClaimError),
+        reraise=True,
+    )
+    async def _claim_game(self, game: dict | str) -> None:
+        """Claim a single free game, using direct checkout as primary path and product page as fallback."""
+        if isinstance(game, str):
+            url = game
+            title = url.rstrip("/").split("/")[-1]
+            purchase_url = None
+        else:
+            url = game["url"]
+            title = game.get("title", url.rstrip("/").split("/")[-1])
+            purchase_url = game.get("purchase_url")
 
+        game_id = url.rstrip("/").split("/")[-1]
+        user_key = cfg.eg_email or self.user or "EpicUser"
+
+        # Check DB status
         async with async_session() as session:
             obj, created = await get_or_create(
-                session, store="epic", user=self.user or "unknown",
-                game_id=game_id, title=game_id, url=url, status="unknown",
+                session,
+                store="epic",
+                user=user_key,
+                game_id=game_id,
+                title=title,
+                url=url,
+                status="unknown",
             )
-            if not created and obj.status == "claimed":
-                logger.debug("Already claimed, skip: %s", game_id)
+            if not created and obj.status in ("claimed", "failed:region", "failed:requires-base-game"):
+                logger.info("Skipping '%s' (status: %s)", title, obj.status)
                 return
 
-            await self.page.get(url)
-            await self.sleep(4)
+        logger.info("🎯 Attempting to claim: [bold cyan]%s[/bold cyan]", title)
 
-            # ── Handle mature content / age gate ──
-            await self._click_page_button_by_text("Continue", timeout=2, log="mature content gate")
+        # ── Product page flow (avoids Cloudflare challenge from unreferenced /purchase navigation) ──
+        claim_outcome = await self._claim_via_product_page(title, url)
 
-            # ── Detect page state: find the primary action button ──
-            # Epic has two checkout flows:
-            #   NEW (2025+): Direct "Add to library" / "Get" button on checkout overlay
-            #   OLD: "purchase-cta-button" data-testid + payment iframe
-            btn_info = {"text": "", "flow": "unknown"}
-            for _ in range(15):
-                btn_raw = await self.page.evaluate(
-                    """
-                    JSON.stringify((() => {
-                        // NEW flow: "Add to library" button (checkout overlay)
-                        const allBtns = [...document.querySelectorAll('button')];
-                        for (const btn of allBtns) {
-                            const t = (btn.textContent || '').trim().toLowerCase();
-                            if (t.includes('add to library')) return { text: t, flow: 'new_add' };
-                        }
+        # ── Authoritative Verification ──
+        verified = await self._verify_ownership(url)
+        final_status = "claimed" if verified else (claim_outcome or "failed")
 
-                        // Check for "Get" button FIRST (new flow, even if it has purchase-cta-button testid)
-                        for (const btn of allBtns) {
-                            const t = (btn.textContent || '').trim().toLowerCase();
-                            if (t === 'get') return { text: t, flow: 'new_get' };
-                        }
-
-                        // OLD flow: purchase-cta-button (only if text is NOT "get")
-                        const oldBtn = document.querySelector('button[data-testid="purchase-cta-button"]');
-                        if (oldBtn) {
-                            const t = oldBtn.textContent.trim().toLowerCase();
-                            if (t && t !== 'loading' && t !== 'get') return { text: t, flow: 'old_cta' };
-                        }
-
-                        // Check for "In Library" / "Owned" status
-                        for (const btn of allBtns) {
-                            const t = (btn.textContent || '').trim().toLowerCase();
-                            if (t.includes('in library') || t.includes('owned')) return { text: t, flow: 'owned' };
-                        }
-
-                        return { text: '', flow: 'unknown' };
-                    })())
-                    """
-                )
-                try:
-                    btn_info = json.loads(btn_raw) if isinstance(btn_raw, str) else {"text": "", "flow": "unknown"}
-                except (json.JSONDecodeError, TypeError):
-                    btn_info = {"text": "", "flow": "unknown"}
-                if btn_info.get("text"):
-                    break
-                await self.sleep(1)
-
-            btn_text = btn_info.get("text", "")
-            flow_type = btn_info.get("flow", "unknown")
-
-            # ── Read title ──
-            title = await self.page.evaluate(
-                """
-                (() => {
-                    // Check for bundle first
-                    const isBundlePage = [...document.querySelectorAll('span')]
-                        .some(s => s.textContent === 'About Bundle');
-                    if (isBundlePage) {
-                        const buySpan = [...document.querySelectorAll('span')]
-                            .find(s => s.textContent.startsWith('Buy '));
-                        if (buySpan) return buySpan.textContent.replace('Buy ', '');
-                    }
-                    return document.querySelector('h1')?.textContent?.trim() || 'Unknown';
-                })()
-                """
+        async with async_session() as session:
+            obj, _ = await get_or_create(
+                session,
+                store="epic",
+                user=user_key,
+                game_id=game_id,
+                title=title,
+                url=url,
+                status=final_status,
             )
-            obj.title = title
-
-            notify_game = {"title": title, "url": url, "status": "failed"}
-            self.notify_games.append(notify_game)
-
-            if "in library" in btn_text or flow_type == "owned":
-                logger.info("'%s' already in library.", title)
-                obj.status = obj.status if obj.status == "claimed" else "existed"
-                notify_game["status"] = "existed"
-                await session.commit()
-                return
-
-            if "requires base game" in btn_text:
-                logger.warning("'%s' requires base game.", title)
-                obj.status = "failed:requires-base-game"
-                notify_game["status"] = "requires base game"
-                await session.commit()
-                return
-
-            if not btn_text:
-                logger.warning("No purchase/claim button found for '%s'.", title)
-                obj.status = "failed"
-                await self.take_screenshot(f"epic_nobutton_{game_id}")
-                await session.commit()
-                return
-
-            logger.info("Claiming '%s'... (flow: %s)", title, flow_type)
-
-            if cfg.dryrun:
-                logger.info("DRYRUN – skipped '%s'.", title)
-                notify_game["status"] = "skipped"
-                await session.commit()
-                return
-
-            # ── NEW FLOW: "Add to library" or "Get" button (direct click, no iframe) ──
-            if flow_type in ("new_add", "new_get"):
-                claimed = await self._handle_new_checkout(title, flow_type)
-
-            # ── OLD FLOW: purchase-cta-button + payment iframe ──
-            elif flow_type == "old_cta":
-                await self.page.evaluate(
-                    """document.querySelector('button[data-testid="purchase-cta-button"]')?.click()"""
-                )
-                await self.sleep(2)
-
-                # Handle intermediate dialogs
-                await self._click_page_button_by_text("Continue", timeout=3, log="Device not supported")
-                await self._click_page_button_by_text("Yes, buy now", timeout=1, log="already own partial")
-
-                # Handle End User License Agreement
-                await self.page.evaluate(
-                    """
-                    (() => {
-                        const cb = document.querySelector('input#agree');
-                        if (cb && !cb.checked) cb.click();
-                        const btns = [...document.querySelectorAll('button')];
-                        const accept = btns.find(b => b.textContent.includes('Accept'));
-                        if (accept) accept.click();
-                    })()
-                    """
-                )
-
-                await self.sleep(3)
-                claimed = await self._handle_purchase_iframe(title)
-            else:
-                logger.warning("Unknown checkout flow '%s' for '%s'.", flow_type, title)
-                claimed = False
-
-            if claimed:
-                import datetime
-                logger.info("✓ Claimed '%s' successfully!", title)
-                obj.status = "claimed"
-                obj.updated_at = datetime.datetime.now(datetime.timezone.utc)
-                notify_game["status"] = "claimed"
-            else:
-                logger.error("Failed to claim '%s'.", title)
-                obj.status = "failed"
-                notify_game["status"] = "failed"
-                await self.take_screenshot(f"epic_failed_{game_id}")
-                if cfg.notify_claim_fails:
-                    await notify(f"epic-games: failed to claim {title}")
-
+            obj.status = final_status
             await session.commit()
 
-    # ------------------------------------------------------------------
-    # NEW checkout flow: "Add to library" (2025+)
-    # ------------------------------------------------------------------
+        if verified:
+            logger.info("✓ [bold green]Authoritatively verified in library:[/bold green] %s", title)
+            self.notify_games.append({"title": title, "url": url, "status": "claimed"})
+        elif final_status.startswith("failed:"):
+            logger.warning("Claim outcome for '%s': %s", title, final_status)
+            self.notify_games.append({"title": title, "url": url, "status": final_status})
+        else:
+            logger.warning("✗ Claim failed to verify for '%s'. Saving screenshot.", title)
+            await self.take_screenshot(f"epic_failed_{filenamify(title)}")
+            self.notify_games.append({"title": title, "url": url, "status": "failed"})
 
-    async def _handle_new_checkout(self, title: str, flow_type: str) -> bool:
-        """Handle Epic's new direct checkout flow (2025+).
+    async def _claim_via_product_page(self, title: str, url: str) -> str:
+        """Product page flow: navigate to page, dismiss gates, click 'Get', run checkout machine."""
+        await self.page.get(url)
+        await self._wait_for_cloudflare()
+        await self.sleep(2)
 
-        Two variants:
-          new_add: "Add to library" is already visible → click it directly.
-          new_get: "Get" button on product page → Continue dialog → checkout
-                   overlay with "Add to library" → click it.
+        # Age gate / mature content
+        await click_by_text(
+            self.page,
+            ["continue", "view product"],
+            exact=True,
+            selector="button, [role='button']",
+            timeout=5.0,
+        )
 
-        Uses CDP Input.dispatchMouseEvent for all clicks to bypass React
-        synthetic event handling.
+        # Wait up to 10s for the CTA button to finish loading
+        for _ in range(10):
+            cta_ready = await safe_eval(
+                self.page,
+                """
+                (() => {
+                    const btns = [...document.querySelectorAll('button, [data-testid="purchase-cta-button"]')];
+                    return btns.some(b => {
+                        const t = (b.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                        return t === 'in library' || t === 'owned' || t === 'get' || t === 'get it free' || t === 'add to library' || t.includes('requires base game');
+                    });
+                })()
+                """,
+                timeout=5.0,
+            )
+            if cta_ready:
+                break
+            await self.sleep(1)
+
+        # Check if already owned
+        is_owned = await safe_eval(
+            self.page,
+            """
+            (() => {
+                const btns = [...document.querySelectorAll('button, [data-testid="purchase-cta-button"]')];
+                return btns.some(b => {
+                    const t = (b.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    return t === 'in library' || t === 'owned';
+                });
+            })()
+            """,
+            timeout=5.0,
+        )
+        if is_owned:
+            return "claimed"
+
+        # Click exact "Add to library" / "Get" / "Get It Free"
+        clicked_get = await click_by_text(
+            self.page,
+            ["add to library", "get", "get it free"],
+            exact=True,
+            selector="button, [role='button']",
+            timeout=8.0,
+        )
+        if not clicked_get:
+            # Check 500 error on product page
+            body = await safe_eval(self.page, "document.body?.innerText || ''", timeout=5.0) or ""
+            if "500" in body or "unexpected error" in body.lower():
+                raise RetryableClaimError(f"Epic 500 error on {url}")
+            logger.warning("Could not find 'Get' button for '%s'", title)
+            await self.take_screenshot(f"epic_nobutton_{filenamify(title)}")
+            return "failed:no_button"
+
+        logger.info("Clicked '%s' button on product page for '%s'", clicked_get, title)
+        await self.sleep(3)
+        return await self._run_checkout_state_machine(title, url)
+
+    async def _run_checkout_state_machine(self, title: str, product_url: str) -> str:
+        """Unified checkout state machine handling top-level checkout and OOP iframe overlays.
+
+        Handles:
+          - EULA checkbox + "I Accept" / "I Agree"
+          - "Place Order" / "Add to library"
+          - Device unsupported warnings ("Continue")
+          - Parental PIN
+          - Region locks & base game requirements
+          - Success confirmations
         """
-        try:
-            # ── Step 1: Click the initial button ("Get" or "Add to library") ──
-            initial_btn = "add to library" if flow_type == "new_add" else "get"
-            clicked = await self._cdp_click_element_by_text(initial_btn, timeout=5)
+        logger.debug("Entering checkout state machine for '%s'...", title)
 
-            if not clicked:
-                logger.warning("Could not find '%s' button for '%s'.", initial_btn, title)
-                return False
+        for attempt in range(30):
+            current_url = self.page.url
 
-            logger.info("Clicked '%s' button for '%s'.", initial_btn, title)
-            await self.sleep(3)
+            # Redirected to login mid-claim
+            if "/id/login" in current_url:
+                logger.warning("Encountered login redirect during checkout for '%s'. Re-ensuring login...", title)
+                await self._ensure_logged_in()
+                raise RetryableClaimError("Redirected to login mid-checkout")
 
-            # ── Step 2: Handle intermediate dialogs ──
-            # "Device not supported" → Continue
-            cont_clicked = await self._cdp_click_element_by_text("continue", timeout=5)
-            if cont_clicked:
-                logger.info("Clicked 'Continue' dialog. Waiting for checkout overlay...")
-                # The checkout overlay takes several seconds to load after Continue
-                await self.sleep(5)
-            else:
-                logger.debug("No 'Continue' dialog found, proceeding.")
-                await self.sleep(2)
+            # Check for 5xx errors
+            body_text = (await safe_eval(self.page, "document.body?.innerText || ''", timeout=8.0) or "").lower()
+            if "500" in body_text and "error" in body_text:
+                raise RetryableClaimError("Epic 500 server error in checkout")
 
-            # EULA / Terms acceptance (check before Add to library)
-            await self.page.evaluate(
+            # Check region lock
+            if "unavailable in your region" in body_text or "not available in your region" in body_text:
+                logger.warning("'%s' is region-locked in your account's region.", title)
+                await self.take_screenshot(f"epic_region_{filenamify(title)}")
+                return "failed:region"
+
+            # Check base game requirement
+            if "requires a base game" in body_text or "requires base game" in body_text:
+                logger.warning("'%s' requires a base game.", title)
+                return "failed:requires-base-game"
+
+            # Check success condition on top page
+            if (
+                "thanks for your order" in body_text
+                or "thank you for buying" in body_text
+                or "it's all yours" in body_text
+                or "thank you for your purchase" in body_text
+            ):
+                logger.info("Checkout confirmation detected on top-level page for '%s'!", title)
+                await click_by_text(
+                    self.page,
+                    ["continue browsing", "continue", "done"],
+                    exact=False,
+                    selector="button, a, [role='button']",
+                    timeout=5.0,
+                )
+                return "claimed"
+
+            # Check if button on product page already flipped to 'In Library' / 'Owned'
+            if attempt >= 1:
+                now_owned = await safe_eval(
+                    self.page,
+                    """
+                    (() => {
+                        const hasIframe = !!document.querySelector('#webPurchaseContainer iframe');
+                        if (hasIframe) return false;
+                        const btns = [...document.querySelectorAll('button, [data-testid="purchase-cta-button"]')];
+                        return btns.some(b => {
+                            const t = (b.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                            return t === 'in library' || t === 'owned';
+                        });
+                    })()
+                    """,
+                    timeout=5.0,
+                )
+                if now_owned:
+                    logger.info("Product page button flipped to 'In Library' for '%s'!", title)
+                    return "claimed"
+
+            # Handle parental PIN
+            if cfg.eg_parentalpin:
+                pin_entered = await safe_eval(
+                    self.page,
+                    f"""
+                    (() => {{
+                        const inp = document.querySelector('input.payment-pin-code__input, input[type="password"]');
+                        if (inp && inp.offsetParent !== null) {{
+                            inp.focus();
+                            inp.value = {json.dumps(cfg.eg_parentalpin)};
+                            inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                            inp.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            return true;
+                        }}
+                        return false;
+                    }})()
+                    """,
+                    timeout=5.0,
+                )
+                if pin_entered:
+                    await click_by_text(
+                        self.page,
+                        ["continue", "submit"],
+                        exact=False,
+                        selector="button, [role='button']",
+                        timeout=5.0,
+                    )
+
+            # EULA acceptance checkbox
+            await safe_eval(
+                self.page,
                 """
                 (() => {
                     const cb = document.querySelector('input#agree, input[type="checkbox"]');
-                    if (cb && !cb.checked) cb.click();
+                    if (cb && !cb.checked && cb.offsetParent !== null) cb.click();
                 })()
-                """
-            )
-            await self._cdp_click_element_by_text("accept", timeout=1)
-            await self._cdp_click_element_by_text("i agree", timeout=1)
-
-            # ── Step 3: If we clicked "Get", wait for checkout overlay ──
-            if flow_type == "new_get":
-                logger.debug("Looking for 'Add to library' or 'I accept' on checkout overlay...")
-                add_clicked = False
-                accepted = False
-                
-                for attempt in range(25):
-                    # Check main page for Add to Library
-                    without_cdp = await self.page.evaluate("""
-                        (() => {
-                            const btns = [...document.querySelectorAll('button')];
-                            const btn = btns.find(b => {
-                                const t = (b.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-                                return t.includes('add to library');
-                            });
-                            return btn ? true : false;
-                        })()
-                    """)
-                    
-                    if without_cdp and not add_clicked:
-                        logger.debug("Found 'Add to library' button. Clicking via CDP...")
-                        await self.sleep(1)
-                        add_clicked = await self._cdp_click_element_by_text("add to library", timeout=2)
-                        await self.sleep(2)
-                    
-                    # Search for 'I accept' on main page
-                    needs_accept = await self.page.evaluate("""
-                        (() => {
-                            const btns = [...document.querySelectorAll('button')];
-                            const btn = btns.find(b => {
-                                const t = (b.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-                                return t.includes('i accept') || t.includes('i agree');
-                            });
-                            return btn ? true : false;
-                        })()
-                    """)
-                    if needs_accept and not accepted:
-                        logger.debug("Found 'I accept' (Right of Withdrawal) on main page. Clicking...")
-                        accepted = await self._cdp_click_element_by_text("accept", timeout=2)
-                        await self.sleep(2)
-
-                    # Also check inside the iframe for 'I accept' or 'Place Order' (just in case)
-                    frame_tree = await self.page.send(uc.cdp.page.get_frame_tree())
-                    iframe_frame_id = self._find_purchase_frame(frame_tree)
-                    
-                    if iframe_frame_id:
-                        ctx_id = await self.page.send(
-                            uc.cdp.page.create_isolated_world(
-                                frame_id=iframe_frame_id,
-                                grant_univeral_access=True,
-                            )
-                        )
-                        # Check "Add to library" inside iframe
-                        if not add_clicked:
-                            did_add = await self._eval_in_frame(ctx_id, """
-                                (() => {
-                                    const btns = [...document.querySelectorAll('button')];
-                                    const btn = btns.find(b => {
-                                        const t = (b.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-                                        return t.includes('add to library');
-                                    });
-                                    if (btn) { btn.click(); return true; }
-                                    return false;
-                                })()
-                            """)
-                            if did_add:
-                                logger.debug("✓ Found and clicked 'Add to library' inside iframe.")
-                                add_clicked = True
-                                await self.sleep(2)
-
-                        # Check "I accept" inside iframe
-                        if not accepted:
-                            did_accept = await self._eval_in_frame(ctx_id, """
-                                (() => {
-                                    const btns = [...document.querySelectorAll('button')];
-                                    const btn = btns.find(b => {
-                                        const t = (b.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-                                        return t.includes('i accept') || t.includes('i agree');
-                                    });
-                                    if (btn) { btn.click(); return true; }
-                                    return false;
-                                })()
-                            """)
-                            if did_accept:
-                                logger.debug("✓ Found and clicked 'I accept' inside iframe.")
-                                accepted = True
-                                await self.sleep(2)
-
-                    if add_clicked and accepted:
-                        # Once we've clicked Add and explicitly handled Accept, we can wait for verification
-                        # We don't break immediately, let already_done or the timeout push us forward
-                        pass
-
-                    # Also check if it was already confirmed (fallback checking main page)
-                    already_done = await self.page.evaluate(
-                        """
-                        (() => {
-                            const body = (document.body?.innerText || '').replace(/\\s+/g, ' ').toLowerCase();
-                            return body.includes('thank you') || body.includes('in library')
-                                || body.includes('in your library') || body.includes('successfully');
-                        })()
-                        """
-                    )
-                    if already_done:
-                        logger.info("Already confirmed without needing more clicks.")
-                        return True
-
-                    await self.sleep(2)
-
-                if not add_clicked:
-                    logger.warning("'Add to library' not found for '%s'. Taking screenshot.", title)
-                    await self.take_screenshot(f"epic_no_addlib_{title[:20]}")
-                    
-                    # Last resort: try Continue in case another dialog appeared
-                    await self._cdp_click_element_by_text("continue", timeout=3)
-                    await self.sleep(3)
-
-                await self.sleep(3)
-
-            elif flow_type == "new_add":
-                await self.sleep(3)
-
-            # ── Step 4: Verify claim success ──
-            for _ in range(15):
-                success = await self.page.evaluate(
-                    """
-                    (() => {
-                        function checkDoc(doc) {
-                            try {
-                                const body = (doc.body?.innerText || '').replace(/\\s+/g, ' ').toLowerCase();
-                                if (body.includes('thank you') || body.includes('successfully')
-                                    || (body.includes('in library') && !body.includes('add it to your library'))) return true;
-
-                                const btns = [...doc.querySelectorAll('button')];
-                                for (const btn of btns) {
-                                    const t = (btn.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-                                    if (t === 'in library') return true;
-                                }
-
-                                const frames = [...doc.querySelectorAll('iframe')];
-                                for (const f of frames) {
-                                    try {
-                                        if (f.contentDocument && checkDoc(f.contentDocument)) return true;
-                                    } catch(e) {}
-                                }
-                            } catch(e) {}
-                            return false;
-                        }
-                        return checkDoc(document);
-                    })()
-                    """
-                )
-                if success:
-                    return True
-                await self.sleep(1)
-
-            logger.warning("No confirmation found after checkout for '%s'.", title)
-            return False
-
-        except Exception:
-            logger.exception("Error in new checkout flow for '%s'.", title)
-            return False
-
-    async def _cdp_click_element_by_text(
-        self, text: str, *, tag: str = "button", timeout: int = 1
-    ) -> bool:
-        """Click an element using CDP Input.dispatchMouseEvent (real mouse click).
-
-        This is the most reliable click method — it sends actual browser-level
-        mouse input at the element's pixel coordinates, bypassing all
-        JavaScript event handling (including React synthetic events).
-
-        Sends: mouseMoved → mousePressed → mouseReleased (like a real human).
-        """
-        import asyncio
-
-        for attempt in range(max(1, timeout)):
-            # Step 1: Find element recursively in main doc and all iframes
-            coords_raw = await self.page.evaluate(
-                """
-                JSON.stringify((() => {
-                    function findEl(doc, ox, oy) {
-                        try {
-                            const btns = [...doc.querySelectorAll('%s')];
-                            const btn = btns.find(b => (b.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase().includes('%s'));
-                            if (btn) {
-                                btn.scrollIntoView({ block: 'center', behavior: 'instant' });
-                                const rect = btn.getBoundingClientRect();
-                                return { 
-                                    x: ox + rect.x + rect.width / 2, 
-                                    y: oy + rect.y + rect.height / 2,
-                                    w: rect.width, h: rect.height
-                                };
-                            }
-                            // Search iframes
-                            const frames = [...doc.querySelectorAll('iframe')];
-                            for (const f of frames) {
-                                try {
-                                    if (f.contentDocument) {
-                                        const fRect = f.getBoundingClientRect();
-                                        const res = findEl(f.contentDocument, ox + fRect.x, oy + fRect.y);
-                                        if (res) return res;
-                                    }
-                                } catch(e) {}
-                            }
-                        } catch(e) {}
-                        return null;
-                    }
-                    return findEl(document, 0, 0);
-                })())
-                """ % (tag, text)
+                """,
+                timeout=5.0,
             )
 
-            try:
-                coords = json.loads(coords_raw) if isinstance(coords_raw, str) else None
-            except (json.JSONDecodeError, TypeError):
-                coords = None
-
-            if not coords:
-                await self.sleep(1)
-                continue
-
-            x, y = coords["x"], coords["y"]
-            logger.debug("Found '%s' at (%.0f, %.0f) size %.0fx%.0f", text, x, y, coords.get("w", 0), coords.get("h", 0))
-
-            # Step 2: Send CDP mouse events (mouseMoved → mousePressed → mouseReleased)
-            try:
-                # First move the mouse to the target (required for proper event routing)
-                await self.page.send(
-                    uc.cdp.input_.dispatch_mouse_event(
-                        type_="mouseMoved",
-                        x=x,
-                        y=y,
-                    )
-                )
-                await asyncio.sleep(0.05)
-
-                # Press
-                await self.page.send(
-                    uc.cdp.input_.dispatch_mouse_event(
-                        type_="mousePressed",
-                        x=x,
-                        y=y,
-                        button=uc.cdp.input_.MouseButton("left"),
-                        click_count=1,
-                    )
-                )
-                await asyncio.sleep(0.1)
-
-                # Release
-                await self.page.send(
-                    uc.cdp.input_.dispatch_mouse_event(
-                        type_="mouseReleased",
-                        x=x,
-                        y=y,
-                        button=uc.cdp.input_.MouseButton("left"),
-                        click_count=1,
-                    )
-                )
-                logger.debug("CDP click OK at (%.0f, %.0f) for '%s'.", x, y, text)
-                return True
-            except Exception as exc:
-                logger.warning("CDP click failed for '%s': %s", text, exc)
-                await self.sleep(1)
-
-        return False
-
-    # ------------------------------------------------------------------
-    # Purchase iframe handling (via CDP) — OLD flow
-    # ------------------------------------------------------------------
-
-    async def _handle_purchase_iframe(self, title: str) -> bool:
-        """Complete the purchase inside Epic's payment iframe.
-
-        Epic's checkout is inside a cross-origin iframe (payment-store.epicgames.com).
-        Normal JavaScript can't reach inside cross-origin iframes, so we use CDP:
-          1. Find the iframe's unique FrameId from the browser's frame tree
-          2. Create an isolated JavaScript execution context inside that frame
-          3. Run our button-clicking scripts inside that context
-        """
-        try:
-            # Wait for the iframe to appear on the main page
-            for attempt in range(10):
-                has_iframe = await self.page.evaluate(
-                    """!!document.querySelector('#webPurchaseContainer iframe')"""
-                )
-                if has_iframe:
-                    break
-                await self.sleep(1)
-            else:
-                logger.warning("No purchase iframe appeared for '%s'", title)
-                return False
-
-            await self.sleep(2)  # let iframe content load
-
-            # Find the iframe's FrameId in the frame tree
-            frame_tree = await self.page.send(uc.cdp.page.get_frame_tree())
-            iframe_frame_id = self._find_purchase_frame(frame_tree)
-            if not iframe_frame_id:
-                logger.warning("Could not locate purchase frame in tree for '%s'", title)
-                return False
-
-            # Step 2: Create an isolated JavaScript context inside the iframe
-            # This gives us the ability to run code inside the payment frame
-            ctx_id = await self.page.send(
-                uc.cdp.page.create_isolated_world(
-                    frame_id=iframe_frame_id,
-                    grant_univeral_access=True,
-                )
+            # Click action buttons across main doc and iframe targets via click_by_text
+            # Priority:
+            # 1. Device unsupported warning: Continue / Yes, buy now
+            # 2. Terms agreement: I Accept / I Agree / Accept
+            # 3. Checkout confirmation: Add to library / Place Order
+            clicked_cont = await click_by_text(
+                self.page,
+                ["continue", "yes, buy now"],
+                exact=True,
+                selector="button, [role='button']",
+                browser=self.browser,
+                timeout=6.0,
             )
-            logger.debug("Created isolated world in purchase iframe, ctx=%s", ctx_id)
-
-            text_content = await self._eval_in_frame(ctx_id, "document.body?.innerText || ''")
-
-            # Check for "unavailable in your region" using innerText to ignore hidden script tags
-            unavailable = await self._eval_in_frame(ctx_id, """
-                document.body?.innerText?.toLowerCase()?.includes('unavailable in your region') || false
-            """)
-            if unavailable:
-                logger.error("'%s' is unavailable in your region!", title)
-                return False
-
-            # Handle parental PIN if configured
-            if cfg.eg_parentalpin:
-                has_pin = await self._eval_in_frame(ctx_id, """
-                    !!document.querySelector('.payment-pin-code')
-                """)
-                if has_pin:
-                    logger.debug("Entering parental PIN")
-                    pin = cfg.eg_parentalpin
-                    await self._eval_in_frame(ctx_id, f"""
-                        (() => {{
-                            const input = document.querySelector('input.payment-pin-code__input');
-                            if (input) {{
-                                input.focus();
-                                input.value = '{pin}';
-                                input.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                            }}
-                            const btns = [...document.querySelectorAll('button')];
-                            const cont = btns.find(b => b.innerText && b.innerText.toLowerCase().includes('continue'));
-                            if (cont) cont.click();
-                        }})()
-                    """)
-                    await self.sleep(2)
-
-            # Click "Place Order" (wait for it to not be in loading state)
-            for attempt in range(8):
-                clicked = await self._eval_in_frame(ctx_id, """
-                    (() => {
-                        const btns = [...document.querySelectorAll('button')];
-                        const po = btns.find(b =>
-                            b.innerText &&
-                            b.innerText.toLowerCase().includes('place order') &&
-                            !b.querySelector('.payment-loading--loading')
-                        );
-                        if (po && !po.disabled) { po.click(); return true; }
-                        return false;
-                    })()
-                """)
-                if clicked:
-                    logger.debug("Clicked 'Place Order' for '%s'", title)
-                    break
+            if clicked_cont:
+                logger.info("Clicked '%s' dialog in checkout flow for '%s'", clicked_cont, title)
                 await self.sleep(2)
 
+            clicked_accept = await click_by_text(
+                self.page,
+                ["i accept", "i agree", "accept", "agree"],
+                exact=True,
+                selector="button, [role='button']",
+                browser=self.browser,
+                timeout=6.0,
+            )
+            if clicked_accept:
+                logger.info("Clicked '%s' agreement in checkout flow for '%s'", clicked_accept, title)
+                await self.sleep(2)
+
+            clicked_action = await click_by_text(
+                self.page,
+                ["add to library", "place order", "order now", "buy now"],
+                exact=False,
+                selector="button, [role='button']",
+                browser=self.browser,
+                timeout=6.0,
+            )
+            if clicked_action:
+                logger.info("Clicked '%s' in checkout flow for '%s'", clicked_action, title)
+                await self.sleep(2)
+
+            await self.sleep(1.5)
+
+        logger.warning("Checkout state machine timed out after 45s for '%s'", title)
+        await self.take_screenshot(f"epic_timeout_{filenamify(title)}")
+        return "failed:timeout"
+
+    async def _verify_ownership(self, product_url: str) -> bool:
+        """Reload the product page and authoritatively check for 'In Library' or 'Owned' status."""
+        try:
+            await self.page.get(product_url)
+            await self._wait_for_cloudflare()
             await self.sleep(2)
 
-            # Handle "I Accept" / "I Agree" button (EU accounts only)
-            # JS: const btnAgree = iframe.locator('button:has-text("I Accept")');
-            await self._eval_in_frame(ctx_id, """
-                (() => {
-                    const btns = [...document.querySelectorAll('button')];
-                    const agree = btns.find(b =>
-                        b.innerText && (
-                            b.innerText.toLowerCase().includes('i accept') ||
-                            b.innerText.toLowerCase().includes('i agree')
-                        )
-                    );
-                    if (agree) agree.click();
-                })()
-            """)
-
-            # Wait for order confirmation on the MAIN page
-            # Epic shows either "Thanks for your order!" or "It's all yours" dialog
-            for _ in range(20):
-                await self.sleep(2)
-                confirmed = await self.page.evaluate("""
+            return bool(
+                await safe_eval(
+                    self.page,
+                    """
                     (() => {
-                        const body = (document.body?.innerText || '').toLowerCase();
-                        return body.includes('thanks for your order') ||
-                               body.includes("it's all yours") ||
-                               body.includes('thank you for buying');
+                        const allBtns = [...document.querySelectorAll('button, [data-testid="purchase-cta-button"]')];
+                        return allBtns.some(b => {
+                            const t = (b.textContent || '').trim().toLowerCase();
+                            return t === 'in library' || t === 'owned';
+                        });
                     })()
-                """)
-                if confirmed:
-                    # Click "Continue browsing" to dismiss the success dialog
-                    await self.page.evaluate("""
-                        (() => {
-                            const btns = [...document.querySelectorAll('button, a')];
-                            const cb = btns.find(b => {
-                                const t = (b.textContent || '').trim().toLowerCase();
-                                return t === 'continue browsing' || t.includes('continue');
-                            });
-                            if (cb) cb.click();
-                        })()
-                    """)
-                    await self.sleep(1)
-                    return True
-
-            logger.warning("Timed out waiting for order confirmation for '%s'", title)
-            return False
-
-        except Exception:
-            logger.exception("Error in purchase iframe handling for '%s'", title)
-            return False
-
-    def _find_purchase_frame(self, frame_tree) -> str | None:
-        """Search through all browser frames to find the payment/purchase iframe."""
-        if not hasattr(frame_tree, 'child_frames') or not frame_tree.child_frames:
-            return None
-        for child in frame_tree.child_frames:
-            url = child.frame.url or ""
-            if "payment" in url or "purchase" in url or "webPurchaseContainer" in url:
-                return child.frame.id_
-            found = self._find_purchase_frame(child)
-            if found:
-                return found
-        return None
-
-    async def _eval_in_frame(self, context_id: int, expression: str):
-        """Evaluate JavaScript in a specific frame's isolated world via CDP."""
-        try:
-            result = await self.page.send(
-                uc.cdp.runtime.evaluate(
-                    expression=expression,
-                    context_id=context_id,
-                    return_by_value=True,
+                    """,
+                    timeout=10.0,
                 )
             )
-            # nodriver returns (RemoteObject, Optional[ExceptionDetails])
-            if isinstance(result, tuple):
-                remote_obj = result[0]
-                return remote_obj.value if remote_obj else None
-            if result and hasattr(result, 'value'):
-                return result.value
-            return None
-        except Exception:
-            logger.debug("eval_in_frame failed: %s...", expression[:60])
-            return None
-
-    async def _click_page_button_by_text(
-        self, text: str, *, timeout: int = 3, log: str = ""
-    ) -> bool:
-        """Find and click a button on the main page by its text content.
-
-        Uses page.evaluate() instead of nodriver's find() to avoid issues
-        with Playwright-style pseudo-selectors like :has-text() which nodriver
-        does not support.
-        """
-        for _ in range(max(1, timeout)):
-            clicked = await self.page.evaluate(f"""
-                (() => {{
-                    const btns = [...document.querySelectorAll('button')];
-                    const btn = btns.find(b => b.textContent.includes('{text}'));
-                    if (btn) {{ btn.click(); return true; }}
-                    return false;
-                }})()
-            """)
-            if clicked:
-                if log:
-                    logger.debug("Clicked '%s' button (%s)", text, log)
-                await self.sleep(1)
-                return True
-            await self.sleep(1)
-        return False
+        except Exception as e:
+            logger.debug("Verification check error: %s", e)
+            return False
 
 
-async def claim_epic() -> dict:
+async def claim_epic(manual_login: bool = False) -> dict:
     """Convenience entry point."""
-    claimer = EpicGamesClaimer()
+    claimer = EpicGamesClaimer(manual_login=manual_login)
     await claimer.run()
     return {"store": "Epic Games", "user": claimer.user, "games": claimer.notify_games}

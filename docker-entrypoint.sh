@@ -10,9 +10,11 @@ set -eo pipefail
 # Browser profile directory (can be customized via BROWSER_DIR env var)
 BROWSER="${BROWSER_DIR:-data/browser}"
 
-# Remove Chrome's profile lock file to prevent "profile in use" errors
+# Remove Chrome's profile lock files recursively to prevent "profile in use" errors
 # after the container was stopped ungracefully (e.g. power loss, docker kill)
-rm -f "/fgc/$BROWSER/SingletonLock"
+if [ -d "/fgc/$BROWSER" ]; then
+	find "/fgc/$BROWSER" \( -name "SingletonLock" -o -name "SingletonCookie" -o -name "SingletonSocket" \) -exec rm -f {} +
+fi
 
 # Remove stale X11 display lock files that remain when reusing containers
 # (common with 'docker compose up' after a restart)
@@ -41,9 +43,21 @@ fi
     -geometry "${WIDTH}x${HEIGHT}" \
     -depth "${DEPTH}" \
     -rfbport "${VNC_PORT}" \
-    $pw -vgl \
+    $pw \
     -log /fgc/data/TurboVNC.log \
     -xstartup /usr/bin/ratpoison > /dev/null 2>&1
+
+# Wait for X server display socket to be created
+echo -n "Waiting for X server display socket..."
+for i in {1..100}; do
+    if [ -S /tmp/.X11-unix/X1 ]; then
+        break
+    fi
+    echo -n "."
+    sleep 0.1
+done
+echo " Ready!"
+sleep 1.5 # Extra time for window manager and display server to settle
 
 echo "TurboVNC is running on port $VNC_PORT ($pwt) with resolution ${WIDTH}x${HEIGHT}"
 

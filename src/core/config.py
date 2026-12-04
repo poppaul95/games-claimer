@@ -58,6 +58,7 @@ class Config:
     novnc_port: str | None = os.getenv("NOVNC_PORT")
     vnc_ip: str = os.getenv("VNC_IP", "localhost")
     scheduler_hours: int = _int("SCHEDULER_HOURS", 12)
+    store_timeout: int = _int("STORE_TIMEOUT", 900)  # seconds per store run
 
     # --- DB Reset ---
     reset_db_games: bool = _bool("RESET_DB_GAMES", default=False)
@@ -84,13 +85,13 @@ class Config:
     # --- Epic Games ---
     eg_email: str | None = os.getenv("EG_EMAIL") or os.getenv("EMAIL")
     eg_password: str | None = os.getenv("EG_PASSWORD") or os.getenv("PASSWORD")
-    eg_otpkey: str | None = os.getenv("EG_OTPKEY")
+    eg_otpkey: str | None = os.getenv("EG_OTPKEY").replace(" ", "").upper() if os.getenv("EG_OTPKEY") else None
     eg_parentalpin: str | None = os.getenv("EG_PARENTALPIN")
 
     # --- Prime Gaming ---
     pg_email: str | None = os.getenv("PG_EMAIL") or os.getenv("EMAIL")
     pg_password: str | None = os.getenv("PG_PASSWORD") or os.getenv("PASSWORD")
-    pg_otpkey: str | None = os.getenv("PG_OTPKEY")
+    pg_otpkey: str | None = os.getenv("PG_OTPKEY").replace(" ", "").upper() if os.getenv("PG_OTPKEY") else None
     pg_force_check_collected: bool = _bool("PG_FORCE_CHECK_COLLECTED")
     pg_redeem: bool = _bool("PG_REDEEM")
     pg_claimdlc: bool = _bool("PG_CLAIMDLC")

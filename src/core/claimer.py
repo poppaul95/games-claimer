@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 
 import nodriver as uc
 
+import src.core.browser_utils  # noqa: F401 – ensures uc.Tab.evaluate patch is applied
 from src.core.config import cfg
 
 logger = logging.getLogger("fgc.claimer")
@@ -57,72 +58,72 @@ class BaseClaimer:
     def logger(self):
         return logging.getLogger(f"fgc.{self.store_name}")
 
-    def __init__(self) -> None:
+    def __init__(self, manual_login: bool = False) -> None:
         self.browser: uc.Browser | None = None
         self.page: uc.Tab | None = None
         self.user: str | None = None
         self.notify_games: list[dict] = []
+        self.manual_login: bool = manual_login
+
+    def get_fallback_user(self) -> str:
+        if self.store_name == "epic":
+            return cfg.eg_email or "EpicUser"
+        elif self.store_name == "gog":
+            return cfg.gog_email or "GOGUser"
+        elif self.store_name == "prime":
+            return cfg.pg_email or "PrimeUser"
+        elif self.store_name == "steam":
+            return cfg.steam_username or "SteamUser"
+        return "UnknownUser"
+
+    async def clear_login_issue(self, user: str) -> None:
+        try:
+            from src.core.database import async_session, ClaimedGame
+            from sqlalchemy import delete
+            async with async_session() as session:
+                stmt = delete(ClaimedGame).where(
+                    ClaimedGame.store == self.store_name,
+                    ClaimedGame.user == user,
+                    ClaimedGame.game_id == "login_issue"
+                )
+                await session.execute(stmt)
+                await session.commit()
+        except Exception:
+            self.logger.exception("Failed to clear login issue in database")
+
+    async def report_login_issue(self, user: str, error_message: str) -> None:
+        try:
+            from src.core.database import async_session, ClaimedGame
+            await self.clear_login_issue(user)
+            async with async_session() as session:
+                obj = ClaimedGame(
+                    store=self.store_name,
+                    user=user,
+                    game_id="login_issue",
+                    title=f"{self.store_name.title()} Login Failed",
+                    url=None,
+                    status=f"failed: login issue ({error_message})",
+                )
+                session.add(obj)
+                await session.commit()
+        except Exception:
+            self.logger.exception("Failed to write login issue to database")
+
+        # Append to notify_games so summary notifications get it
+        self.notify_games.append({
+            "title": f"{self.store_name.title()} Login Failed",
+            "url": None,
+            "status": f"failed: login issue ({error_message})"
+        })
 
     # ------------------------------------------------------------------
     # Browser lifecycle
     # ------------------------------------------------------------------
 
     # Stealth JS injected BEFORE every page load via CDP
-    # (addScriptToEvaluateOnNewDocument ensures it runs before any site JS)
+    # Keeps native Linux Chrome fingerprint intact so Cloudflare Turnstile passes,
+    # while disabling WebAuthn passkey prompts that block automated login.
     _STEALTH_JS = """
-    // --- navigator.webdriver ---
-    Object.defineProperty(navigator, 'webdriver', {
-        get: () => undefined,
-    });
-
-    // --- Realistic plugins ---
-    Object.defineProperty(navigator, 'plugins', {
-        get: () => [
-            { name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer' },
-            { name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai' },
-            { name: 'Native Client', filename: 'internal-nacl-plugin' },
-        ],
-    });
-
-    // --- Languages (sometimes empty in headless) ---
-    Object.defineProperty(navigator, 'languages', {
-        get: () => ['en-US', 'en'],
-    });
-
-    // --- Hardware concurrency (must be realistic) ---
-    Object.defineProperty(navigator, 'hardwareConcurrency', {
-        get: () => 4,
-    });
-
-    // --- Device memory (must be realistic) ---
-    Object.defineProperty(navigator, 'deviceMemory', {
-        get: () => 8,
-    });
-
-    // --- Platform (must match a real desktop) ---
-    Object.defineProperty(navigator, 'platform', {
-        get: () => 'Win32',
-    });
-
-    // --- WebGL vendor/renderer spoofing ---
-    // Epic's anti-bot checks WebGL capabilities; software renderers trigger captcha.
-    const _getParameter = WebGLRenderingContext.prototype.getParameter;
-    WebGLRenderingContext.prototype.getParameter = function(param) {
-        // UNMASKED_VENDOR_WEBGL
-        if (param === 0x9245) return 'Google Inc. (NVIDIA)';
-        // UNMASKED_RENDERER_WEBGL
-        if (param === 0x9246) return 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Direct3D11 vs_5_0 ps_5_0, D3D11)';
-        return _getParameter.call(this, param);
-    };
-    if (typeof WebGL2RenderingContext !== 'undefined') {
-        const _getParameter2 = WebGL2RenderingContext.prototype.getParameter;
-        WebGL2RenderingContext.prototype.getParameter = function(param) {
-            if (param === 0x9245) return 'Google Inc. (NVIDIA)';
-            if (param === 0x9246) return 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Direct3D11 vs_5_0 ps_5_0, D3D11)';
-            return _getParameter2.call(this, param);
-        };
-    }
-
     // --- Disable passkeys (prevents passkey dialogs blocking login) ---
     if (navigator.credentials) {
         navigator.credentials.create = async () => Promise.reject(
@@ -132,16 +133,9 @@ class BaseClaimer:
             new Error('Passkeys disabled')
         );
     }
-
-    // --- Permissions API (hide "denied" automation fingerprint) ---
-    const _query = window.Permissions?.prototype?.query;
-    if (_query) {
-        window.Permissions.prototype.query = function(params) {
-            if (params?.name === 'notifications') {
-                return Promise.resolve({ state: Notification.permission });
-            }
-            return _query.call(this, params);
-        };
+    if (window.PublicKeyCredential) {
+        PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = async () => false;
+        PublicKeyCredential.isConditionalMediationAvailable = async () => false;
     }
     """
 
@@ -164,7 +158,7 @@ class BaseClaimer:
         store_browser_dir = cfg.browser_dir / self.store_name
         store_browser_dir.mkdir(parents=True, exist_ok=True)
 
-        # Disable Chrome's "Save password?" popup by setting profile preferences
+        # Disable Chrome's "Save password?" popup and leak detection by setting profile preferences
         prefs_dir = store_browser_dir / "Default"
         prefs_dir.mkdir(parents=True, exist_ok=True)
         prefs_file = prefs_dir / "Preferences"
@@ -177,9 +171,12 @@ class BaseClaimer:
             prefs["credentials_enable_autosignin"] = False
             prefs.setdefault("profile", {})
             prefs["profile"]["password_manager_enabled"] = False
+            prefs["profile"]["password_manager_leak_detection"] = False
+            prefs.setdefault("translate", {})
+            prefs["translate"]["enabled"] = False
             prefs_file.write_text(_json.dumps(prefs), encoding="utf-8")
-        except Exception:
-            pass  # Non-critical
+        except Exception as e:
+            self.logger.debug("Failed to seed Chrome preferences: %s", e)
 
         # Cleanup Chrome lock files to prevent crashes when container hostname changes
         # Note: We must use unlink(missing_ok=True) because these are often broken
@@ -223,7 +220,7 @@ class BaseClaimer:
             "--disable-backgrounding-occluded-windows",
             "--disable-breakpad",
             "--disable-component-update",
-            "--disable-features=AudioServiceOutOfProcess,Translate,TranslateUI",
+            "--disable-features=AudioServiceOutOfProcess,Translate,TranslateUI,WebAuthenticationConditionalUI,PasswordManagerPasskeys",
             "--disable-translate",
             "--disable-ipc-flooding-protection",
             "--disable-renderer-backgrounding",
@@ -241,23 +238,6 @@ class BaseClaimer:
         if extra_args:
             args.extend(extra_args)
 
-        # Forcefully disable Google Translate at the Chromium profile level
-        try:
-            import json
-            store_browser_dir.mkdir(parents=True, exist_ok=True)
-            default_dir = store_browser_dir / "Default"
-            default_dir.mkdir(exist_ok=True)
-            prefs_file = default_dir / "Preferences"
-            prefs = {}
-            if prefs_file.exists():
-                prefs = json.loads(prefs_file.read_text("utf-8"))
-            if "translate" not in prefs:
-                prefs["translate"] = {}
-            prefs["translate"]["enabled"] = False
-            prefs_file.write_text(json.dumps(prefs), "utf-8")
-        except Exception as e:
-            self.logger.debug("Failed to seed Chrome preferences: %s", e)
-
         self.browser = await uc.start(
             headless=headless,
             sandbox=False,  # required when running as root in Docker
@@ -268,25 +248,60 @@ class BaseClaimer:
 
         # Get the main tab
         self.page = await self.browser.get("about:blank")
+        await self._setup_tab(self.page)
 
-        # --- Inject stealth patches via CDP (runs BEFORE any page JS) ---
-        # Unlike page.evaluate(), addScriptToEvaluateOnNewDocument ensures
-        # our patches are active when the WAF/anti-bot first evaluates the
-        # browser fingerprint on navigation.
+        self.log_browser_ready()
+        return self.browser
+
+    async def _setup_tab(self, tab: uc.Tab) -> None:
+        """Inject passkey-disabling script into a tab without enabling detectable CDP domains."""
         try:
-            await self.page.send(
+            await tab.send(
                 uc.cdp.page.add_script_to_evaluate_on_new_document(
                     source=self._STEALTH_JS,
                 )
             )
             self.logger.debug("Stealth JS injected via CDP.")
         except Exception:
-            # Fallback: inject directly on current page
-            self.logger.debug("CDP injection failed, using evaluate fallback.")
-            await self.page.evaluate(self._STEALTH_JS)
+            try:
+                await tab.evaluate(self._STEALTH_JS)
+            except Exception:
+                pass
 
-        self.log_browser_ready()
-        return self.browser
+    async def set_cookies(self, cookies: list[dict]) -> None:
+        """Set cookies via CDP Network.setCookies.
+
+        Args:
+            cookies: list of dicts with keys: name, value, domain, path, secure, httpOnly, sameSite
+        """
+        if not self.page:
+            return
+        try:
+            cdp_cookies = []
+            for c in cookies:
+                same_site = None
+                s = str(c.get("sameSite", "")).lower()
+                if s == "lax":
+                    same_site = uc.cdp.network.CookieSameSite.LAX
+                elif s == "strict":
+                    same_site = uc.cdp.network.CookieSameSite.STRICT
+                elif s == "none":
+                    same_site = uc.cdp.network.CookieSameSite.NONE
+
+                cookie_param = uc.cdp.network.CookieParam(
+                    name=c["name"],
+                    value=c["value"],
+                    domain=c.get("domain"),
+                    path=c.get("path", "/"),
+                    secure=c.get("secure", False),
+                    http_only=c.get("httpOnly", False),
+                    same_site=same_site,
+                )
+                cdp_cookies.append(cookie_param)
+            await self.page.send(uc.cdp.network.set_cookies(cookies=cdp_cookies))
+            self.logger.debug("Set %d cookies via CDP Network.setCookies", len(cdp_cookies))
+        except Exception as e:
+            self.logger.warning("Failed to set cookies via CDP: %s", e)
 
     def log_browser_ready(self) -> None:
         """Standardised log for browser ready state."""
@@ -294,8 +309,9 @@ class BaseClaimer:
 
     def log_signed_in(self, username: str | None = None) -> None:
         """Standardised log for successful login."""
-        user = username or self.user or "unknown"
-        self.user = user
+        user = str(username or self.user or "unknown")
+        if not self.user:
+            self.user = user
         self.logger.info("🔓 [bold green]Signed in as:[/bold green] %s", user)
 
     async def close_browser(self) -> None:
@@ -344,7 +360,8 @@ class BaseClaimer:
         
         Polls every `interval` seconds, but only logs a waiting message every `log_interval` seconds.
         """
-        timeout = timeout or cfg.vnc_login_timeout
+        if timeout is None:
+            timeout = 600 if self.manual_login else cfg.vnc_login_timeout
         from src.core.notifier import notify
         
         if custom_msg:

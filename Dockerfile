@@ -37,8 +37,8 @@ RUN apt-get update \
     && apt-get install --no-install-recommends -y \
         # VirtualGL + TurboVNC = virtual display; ratpoison = lightweight window manager
         virtualgl turbovnc ratpoison \
-        # noVNC + websockify = VNC viewer accessible through a web browser
-        novnc websockify \
+        # noVNC + websockify = VNC viewer accessible through a web browser; xdotool for native keystrokes
+        novnc websockify xdotool \
     # ── Shared libraries required by Chrome/Chromium ──
     && apt-get install -y --no-install-recommends \
         libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 \
@@ -60,6 +60,10 @@ RUN apt-get update \
     && apt-get autoremove -y \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /var/cache/* /var/tmp/* /tmp/* /usr/share/doc/* \
+    # Disable Chrome password manager and passkeys via managed policy
+    && mkdir -p /etc/opt/chrome/policies/managed /etc/chromium/policies/managed \
+    && echo '{"PasswordManagerEnabled": false, "PasswordManagerPasskeysEnabled": false, "AutofillAddressEnabled": false}' > /etc/opt/chrome/policies/managed/fgc.json \
+    && cp /etc/opt/chrome/policies/managed/fgc.json /etc/chromium/policies/managed/fgc.json \
     # Create a convenient noVNC landing page
     && ln -s /usr/share/novnc/vnc_auto.html /usr/share/novnc/index.html \
     # Make "python" command available (Debian only has "python3" by default)

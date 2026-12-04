@@ -24,7 +24,10 @@ class GOGClaimer(BaseClaimer):
     async def run(self) -> None:
         """Main entry point for the GOG claiming flow."""
         logger.debug("Starting GOG claiming flow")
+        fallback_user = self.get_fallback_user()
         try:
+            await self.clear_login_issue(fallback_user)
+
             # Step 1: Open a Chrome browser with stealth patches
             await self.start_browser()
 
@@ -35,14 +38,20 @@ class GOGClaimer(BaseClaimer):
             # Step 3: Make sure we are logged in (or wait for VNC manual login)
             if not await self._ensure_logged_in():
                 logger.error("Aborting GOG claim flow due to login failure.")
+                await self.report_login_issue(fallback_user, "Failed to sign in")
                 return
+
+            if self.user:
+                await self.clear_login_issue(self.user)
 
             # Step 4: Look for a free game giveaway and claim it
             await self._claim_giveaway()
 
         except Exception as exc:
-            logger.exception("Fatal error")
-            # Send a notification about the crash if notifications are enabled
+            logger.exception("Fatal error in GOG claimer")
+            # Only report a login issue if not signed in
+            if not self.user:
+                await self.report_login_issue(fallback_user, str(exc))
             if cfg.notify_errors:
                 await notify(f"gog failed: {exc}")
         finally:
@@ -166,11 +175,24 @@ class GOGClaimer(BaseClaimer):
         await sign_in.click()
         await self.sleep(3)
 
+        LOGIN_URL = "https://login.gog.com/auth?client_id=46755278331571209&redirect_uri=https%3A%2F%2Fwww.gog.com%2Fon_login_success%3FreturnTo%3D%2Fen%2F&response_type=code&layout=default&locale=en-US"
+
+        # Manual login mode requested
+        if self.manual_login:
+            logger.info("Manual login mode active. Navigating to GOG login page...")
+            await self.page.get(LOGIN_URL)
+            await self.page.evaluate('if(document.documentElement) document.documentElement.setAttribute("translate", "no");')
+            logged_in = await self._wait_for_vnc_login(_is_logged_in)
+            if not logged_in:
+                logger.warning("VNC login timed out – skipping.")
+            return logged_in
+
         # Check if the user provided GOG credentials in the .env file
         email, password = cfg.gog_email, cfg.gog_password
         if not email or not password:
             # No credentials available — ask the user to log in manually via VNC
             logger.warning("GOG_EMAIL / GOG_PASSWORD not set.")
+            await self.page.get(LOGIN_URL)
             logged_in = await self._wait_for_vnc_login(_is_logged_in)
             if not logged_in:
                 logger.warning("VNC login timed out – skipping.")
@@ -180,7 +202,6 @@ class GOGClaimer(BaseClaimer):
         # The browser security model prevents us from interacting with cross-domain iframes.
         # Workaround: navigate directly to the login page URL so the form loads as the main page.
         # After successful login, GOG automatically redirects us back to gog.com.
-        LOGIN_URL = "https://login.gog.com/auth?client_id=46755278331571209&redirect_uri=https%3A%2F%2Fwww.gog.com%2Fon_login_success%3FreturnTo%3D%2Fen%2F&response_type=code&layout=default&locale=en-US"
         logger.debug("Navigating directly to login.gog.com...")
         await self.page.get(LOGIN_URL)
         await self.page.evaluate('if(document.documentElement) document.documentElement.setAttribute("translate", "no");')
@@ -226,19 +247,27 @@ class GOGClaimer(BaseClaimer):
 
         # After successful login, GOG redirects to gog.com/on_login_success then to /en/
         # Wait for redirect back to gog.com and check login status
+        pending_used_code = None
+        used_codes_file = cfg._data_dir / "used_gog_codes.txt"
+
         for idx in range(15):
             current_url = await self.page.evaluate("window.location.href")
             logger.info("GOG Wait Loop %s: current_url is %s", idx, current_url)
-            
+
             await self.page.evaluate('if(document.documentElement) document.documentElement.setAttribute("translate", "no");')
-            
+
             if isinstance(current_url, str) and "gog.com/en" in current_url:
                 # We're back on the main site, check login
                 await self.sleep(2)
                 if await _is_logged_in():
+                    if pending_used_code:
+                        with used_codes_file.open("a", encoding="utf-8") as f:
+                            f.write(pending_used_code + "\n")
+                        logger.debug("Successfully consumed a backup code and appended it to %s", used_codes_file.name)
+                        pending_used_code = None
                     self.log_signed_in()
                     return True
-                    
+
             # Check for 2FA / Email Verification (URL is the most reliable, DOM text as fallback)
             is_2fa = isinstance(current_url, str) and "two_factor" in current_url
             if not is_2fa:
@@ -253,36 +282,41 @@ class GOGClaimer(BaseClaimer):
                                 t.includes('aplikację uwierzytelniającą'));
                     })()
                 """)
-            
+
             if is_2fa:
                 if cfg.gog_otp_enable and cfg.gog_otp_codes:
-                    used_codes_file = cfg._data_dir / "used_gog_codes.txt"
                     used_codes = []
                     if used_codes_file.exists():
                         used_codes = used_codes_file.read_text("utf-8").splitlines()
-                    
+
                     # Find first unused code
                     raw_code = None
                     for c in cfg.gog_otp_codes:
                         if c not in used_codes:
                             raw_code = c
                             break
-                            
+
                     if raw_code:
                         code_to_use = raw_code.replace("-", "").replace(" ", "")[:8]
                         logger.info("GOG 2FA detected! GOG_OTP_ENABLE is true. Using backup code %s...", code_to_use[:3] + "*****")
-                        
+                        pending_used_code = raw_code
+
                         # Ensure we are on the backup code page
                         if "backup" not in current_url:
                             await self.page.get("https://login.gog.com/login/two_factor/backup")
                             await self.sleep(2)
-                        
-                        # Fill the inputs
+
+                        # Fill the inputs (handles single-input field as well as multi-input fields)
                         await self.page.evaluate(f'''
                             (() => {{
                                 const code = "{code_to_use}";
                                 const inputs = Array.from(document.querySelectorAll('input:not([type="hidden"])'));
-                                if (inputs.length > 0) {{
+                                if (inputs.length === 1) {{
+                                    let setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+                                    if (setter) setter.call(inputs[0], code);
+                                    inputs[0].dispatchEvent(new Event("input", {{bubbles: true}}));
+                                    inputs[0].dispatchEvent(new Event("change", {{bubbles: true}}));
+                                }} else if (inputs.length > 1) {{
                                     inputs.forEach((inp, i) => {{
                                         if (i < code.length) {{
                                             let setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
@@ -294,18 +328,13 @@ class GOGClaimer(BaseClaimer):
                             }})()
                         ''')
                         await self.sleep(1)
-                        
+
                         # Click the continue/submit button
                         await self.page.evaluate('''
                             const btn = document.querySelector('button[type="submit"]') || Array.from(document.querySelectorAll('button')).find(b => b.textContent.toLowerCase().includes('contin') || b.textContent.toLowerCase().includes('konty'));
                             if (btn) btn.click();
                         ''')
                         await self.sleep(5)
-                        
-                        # Record the code as used in the persistent data directory
-                        with used_codes_file.open("a", encoding="utf-8") as f:
-                            f.write(raw_code + "\n")
-                        logger.debug("Successfully consumed a backup code and appended it to %s", used_codes_file.name)
                         continue # Jump to the next iteration of the loop to verify login again
                     else:
                         logger.warning("All provided GOG_OTP_CODES have been exhausted! Falling back to VNC...")
@@ -344,9 +373,9 @@ class GOGClaimer(BaseClaimer):
                     return False
 
         # Final check - navigate to main page and verify
-        await self.page.get(URL_CLAIM)
-        await self.sleep(3)
-        if await _is_logged_in():
+        logger.warning("Automated login failed. Falling back to VNC manual login...")
+        logged_in = await self._wait_for_vnc_login(_is_logged_in, timeout=180)
+        if logged_in:
             self.log_signed_in()
             return True
 
@@ -370,19 +399,19 @@ class GOGClaimer(BaseClaimer):
         for _ in range(10):
             # Run JavaScript on the page to find the giveaway banner link
             title = await self.page.evaluate(
-                """(() => {
+                r"""(() => {
                     // Look for the giveaway overlay link (the big banner at the top)
                     const link = document.querySelector('#giveaway .giveaway__overlay-link, a.giveaway__overlay-link');
                     if (link && link.href) {
                         // Extract the game name from the URL, e.g. "the_whispering_valley"
-                        const parts = link.href.split('/');
+                        const parts = link.href.replace(/\/+$/, '').split('/');
                         return parts[parts.length - 1];
                     }
                     // Fallback: search all links on the page for anything in the giveaway section
                     const allLinks = Array.from(document.querySelectorAll('a'));
                     const gwLink = allLinks.find(a => a.getAttribute('selenium-id') === 'giveawayOverlayLink' || (a.href && a.href.includes('/game/') && a.closest('#giveaway')));
                     if (gwLink && gwLink.href) {
-                        const parts = gwLink.href.split('/');
+                        const parts = gwLink.href.replace(/\/+$/, '').split('/');
                         return parts[parts.length - 1];
                     }
                     return null;
@@ -464,6 +493,27 @@ class GOGClaimer(BaseClaimer):
         
         # Query the database for codes that need to be redeemed
         async with async_session() as session:
+            # First, check if any "claimed" rows share a code with an already-redeemed row
+            if not cfg.gog_force_redeem:
+                redeemed_stmt = select(ClaimedGame.code).where(
+                    ClaimedGame.code.isnot(None),
+                    ClaimedGame.code != "",
+                    ClaimedGame.status.in_(("claimed and redeemed", "already redeemed")),
+                )
+                redeemed_res = await session.execute(redeemed_stmt)
+                already_redeemed_codes = {c for c in redeemed_res.scalars().all() if c}
+                if already_redeemed_codes:
+                    dup_stmt = select(ClaimedGame).where(
+                        ClaimedGame.status == "claimed",
+                        ClaimedGame.code.in_(already_redeemed_codes),
+                    )
+                    dup_res = await session.execute(dup_stmt)
+                    dups = dup_res.scalars().all()
+                    if dups:
+                        for d in dups:
+                            d.status = "already redeemed"
+                        await session.commit()
+
             if cfg.gog_force_redeem:
                 # Force mode: re-try ALL codes from the last 60 days (except already redeemed ones)
                 from datetime import datetime, timedelta, timezone
@@ -617,17 +667,32 @@ class GOGClaimer(BaseClaimer):
             await self.sleep(5)
 
             # Check the page to see if redemption was successful.
-            # We look at the page heading and message boxes for success/already-redeemed indicators.
+            # We look at the page heading, message boxes, and full body text for success/already-redeemed indicators.
             # Supports both English and Polish text on the GOG website.
             result_state = await self.page.evaluate("""
                 (() => {
                     const h1 = (document.querySelector('h1')?.textContent || '').toLowerCase();
-                    const msgBox = (document.querySelector('.messages-container, .redeem__message, .status-msg')?.textContent || '').toLowerCase();
+                    const msgBox = (document.querySelector('.messages-container, .redeem__message, .status-msg, .alert, [class*="warning"], [class*="error"], [class*="message"]')?.textContent || '').toLowerCase();
                     const bodyPart = (document.querySelector('.layout-body, main, #main, .content')?.textContent || '').toLowerCase();
+                    const bodyText = (document.body?.innerText || '').toLowerCase();
 
-                    if (h1.includes('success') || h1.includes('sukces') || msgBox.includes('success') || msgBox.includes('sukces') || msgBox.includes('zrealizowano') || msgBox.includes('redeemed')) return 'success';
-                    if (bodyPart.includes('already') || bodyPart.includes('już') || msgBox.includes('already')) return 'already';
-                    if (bodyPart.includes('success') && bodyPart.includes('order')) return 'success';
+                    if (
+                        msgBox.includes('already') || msgBox.includes('już') || msgBox.includes('posiadasz') ||
+                        bodyText.includes('already been used') || bodyText.includes('already used') ||
+                        bodyText.includes('already redeemed') || bodyText.includes('already own') ||
+                        bodyText.includes('code was used') || bodyText.includes('kod został już')
+                    ) return 'already';
+                    if (
+                        bodyText.includes('code has expired') || bodyText.includes('invalid code') ||
+                        bodyText.includes('wygasł')
+                    ) return 'already';
+                    if (
+                        h1.includes('success') || h1.includes('sukces') ||
+                        msgBox.includes('success') || msgBox.includes('sukces') ||
+                        msgBox.includes('zrealizowano') || msgBox.includes('redeemed') ||
+                        (bodyPart.includes('success') && bodyPart.includes('order')) ||
+                        (bodyText.includes('success') && bodyText.includes('order'))
+                    ) return 'success';
                     return 'unknown';
                 })()
             """)
@@ -640,27 +705,25 @@ class GOGClaimer(BaseClaimer):
                 logger.info("✓ Redeemed '%s' on GOG!", title)
                 self.notify_games.append({"title": title, "url": redeem_url, "status": "claimed and redeemed (GOG)"})
                 
-                # Mark the code as fully redeemed in the database
+                # Mark the code as fully redeemed in the database across all matching rows
                 async with async_session() as session:
                     stmt = select(ClaimedGame).where(ClaimedGame.code == code)
                     result = await session.execute(stmt)
-                    obj = result.scalars().first()
-                    if obj:
+                    for obj in result.scalars().all():
                         obj.status = "claimed and redeemed"
-                        await session.commit()
+                    await session.commit()
                         
             elif result_state == 'already':
                 logger.info("'%s' already redeemed on GOG.", title)
                 self.notify_games.append({"title": title, "url": redeem_url, "status": "already redeemed (GOG)"})
                 
-                # Mark as already redeemed so we don't try again next time
+                # Mark as already redeemed across all matching rows so we don't try again next time
                 async with async_session() as session:
                     stmt = select(ClaimedGame).where(ClaimedGame.code == code)
                     result = await session.execute(stmt)
-                    obj = result.scalars().first()
-                    if obj:
+                    for obj in result.scalars().all():
                         obj.status = "already redeemed"
-                        await session.commit()
+                    await session.commit()
             else:
                 logger.warning("GOG redeem result unclear for '%s'. Code: %s", title, code)
                 self.notify_games.append({"title": title, "url": redeem_url, "status": f"code: {code} (GOG, check manually)"})
@@ -669,8 +732,8 @@ class GOGClaimer(BaseClaimer):
             logger.exception("Failed to redeem GOG code for '%s'", title)
             self.notify_games.append({"title": title, "url": url, "status": f"code: {code} (GOG, failed)"})
 
-async def claim_gog() -> dict:
+async def claim_gog(manual_login: bool = False) -> dict:
     """Convenience entry point."""
-    claimer = GOGClaimer()
+    claimer = GOGClaimer(manual_login=manual_login)
     await claimer.run()
     return {"store": "GOG", "user": claimer.user, "games": claimer.notify_games}

@@ -121,14 +121,40 @@ def _resolve_stores(raw: list[str]) -> list[str]:
     return resolved
 
 
-def _get_active_claimers() -> list[tuple[str, object]]:
+def _get_active_claimers() -> tuple[list[tuple[str, object]], bool]:
     """Determine which claimers to run based on CLI args / STORES env var.
 
     Priority:
+      0. run_once_stores.json (one-off trigger from dashboard)
       1. CLI positional args  (e.g.  ``python main.py steam prime``)
       2. ``STORES`` env var   (e.g.  ``STORES=steam,prime``)
       3. All stores           (default)
     """
+    import json
+    manual_login = False
+    run_once_file = cfg._data_dir / "run_once_stores.json"
+    if run_once_file.exists():
+        try:
+            with open(run_once_file, "r") as f:
+                payload = json.load(f)
+            # Remove the file immediately so it's a one-off run
+            run_once_file.unlink(missing_ok=True)
+            if isinstance(payload, dict):
+                stores_data = payload.get("stores", [])
+                manual_login = bool(payload.get("manual_login", False))
+            elif isinstance(payload, list):
+                stores_data = payload
+                manual_login = False
+            else:
+                stores_data = []
+
+            if stores_data:
+                logger.info("Found run_once_stores.json (manual_login=%s): %s", manual_login, stores_data)
+                selected = _resolve_stores(stores_data)
+                return [(ALL_CLAIMERS[k][0], ALL_CLAIMERS[k][1]) for k in selected if k in ALL_CLAIMERS], manual_login
+        except Exception as e:
+            logger.error("Error reading run_once_stores.json: %s", e)
+
     # Collect positional args (skip flags like --once)
     cli_stores = [a for a in sys.argv[1:] if not a.startswith("-")]
 
@@ -139,7 +165,7 @@ def _get_active_claimers() -> list[tuple[str, object]]:
     else:
         selected = ["steam", "epic", "prime", "gog"]
 
-    return [(ALL_CLAIMERS[k][0], ALL_CLAIMERS[k][1]) for k in selected if k in ALL_CLAIMERS]
+    return [(ALL_CLAIMERS[k][0], ALL_CLAIMERS[k][1]) for k in selected if k in ALL_CLAIMERS], manual_login
 
 
 def _print_banner() -> None:
@@ -166,22 +192,41 @@ def _print_banner() -> None:
 
 async def run_claimers() -> None:
     """Run selected claimers sequentially (they each open their own browser)."""
-    claimers = _get_active_claimers()
+    claimers, manual_login = _get_active_claimers()
 
     if not claimers:
         logger.warning("No valid stores selected. Nothing to do.")
         return
 
     store_names = [name for name, _ in claimers]
-    logger.info("🎮 Starting claiming run… %s", ", ".join(store_names))
+    if manual_login:
+        logger.info("🔐 Starting manual login session for: %s", ", ".join(store_names))
+    else:
+        logger.info("🎮 Starting claiming run… %s", ", ".join(store_names))
 
     aggregated_results = []
 
+    import inspect
+    import subprocess
+
     for name, func in claimers:
         try:
-            res = await func()
+            sig = inspect.signature(func)
+            kwargs = {}
+            if "manual_login" in sig.parameters:
+                kwargs["manual_login"] = manual_login
+
+            res = await asyncio.wait_for(func(**kwargs), timeout=cfg.store_timeout)
+
             if isinstance(res, dict) and res.get("games"):
                 aggregated_results.append(res)
+        except asyncio.TimeoutError:
+            logger.error("⏱️ %s claimer timed out after %ds", name, cfg.store_timeout)
+            await notify(f"**{name}** claimer timed out after {cfg.store_timeout}s. Moving to next store.")
+            try:
+                subprocess.run(["pkill", "-f", "chrome"], capture_output=True)
+            except Exception:
+                pass
         except Exception:
             logger.exception("✗ %s crashed", name)
             await notify(f"{name} claimer crashed with an unhandled exception. Check logs.")
@@ -227,27 +272,67 @@ async def run_claimers() -> None:
 
     # Final Summary Notification
     if cfg.notify_summary and aggregated_results:
-        from src.core.notifier import format_game_list
-        msg_parts = []
+        claimed_games = []
+        manual_games = []
+        failed_games = []
+
         for result in aggregated_results:
-            # Filter out games that were "existed" or "already redeemed"
-            relevant_games = [
-                g for g in result["games"]
-                if "status" in g 
-                and "exist" not in g["status"].lower() 
-                and "already" not in g["status"].lower()
-                and "skip" not in g["status"].lower()
-            ]
+            store_name = result["store"]
+            user_name = result.get("user")
             
-            if not relevant_games:
-                continue
+            for g in result["games"]:
+                status_lower = g.get("status", "").lower()
                 
-            header = f"**{result['store']}** ({result['user']}):" if result.get('user') else f"**{result['store']}**:"
-            msg_parts.append(f"{header}\n{format_game_list(relevant_games)}")
-            
-        if msg_parts:
-            final_msg = "\n\n".join(msg_parts)
-            await notify(final_msg)
+                # Check for skipped / already owned games to filter them out
+                if any(s in status_lower for s in ["exist", "already", "skip", "free_to_play"]):
+                    continue
+                
+                # Extract code if present
+                code = g.get("code")
+                if not code and "code:" in status_lower:
+                    parts = g.get("status", "").split(" ")
+                    for p in parts:
+                        if p.endswith(":") and p.lower() == "code:":
+                            idx = parts.index(p)
+                            if idx + 1 < len(parts):
+                                code = parts[idx + 1]
+                                break
+                    if not code:
+                        code = g.get("status", "")
+
+                game_item = {
+                    "title": g.get("title", "Unknown"),
+                    "store": store_name,
+                    "user": user_name,
+                    "url": g.get("url"),
+                    "status": g.get("status", ""),
+                    "code": code
+                }
+
+                if code:
+                    manual_games.append(game_item)
+                elif "claimed" in status_lower or "redeemed" in status_lower:
+                    claimed_games.append(game_item)
+                elif "failed" in status_lower or "requires base game" in status_lower or "needs linking" in status_lower:
+                    failed_games.append(game_item)
+                else:
+                    # Treat unknown/unhandled active statuses as failed/pending for safety
+                    failed_games.append(game_item)
+
+        if claimed_games or manual_games or failed_games:
+            await notify(
+                "",
+                claimed_games=claimed_games,
+                manual_games=manual_games,
+                failed_games=failed_games,
+                title="Free Games Claimer Update"
+            )
+
+    try:
+        from src.core.database import export_legacy_jsons
+        await export_legacy_jsons()
+    except Exception as e:
+        logger.exception("Failed to export legacy JSONs")
 
     logger.info("✔ Claiming run complete.")
 
@@ -276,6 +361,10 @@ async def main() -> None:
                 await session.commit()
         except Exception as e:
             logger.error("Failed to reset DB games: %s", e)
+
+    # Delay slightly to ensure TurboVNC/X11 is fully initialized BEFORE starting Chrome
+    logger.info("Waiting for virtual display to initialize...")
+    await asyncio.sleep(3)
 
     # If --once flag is set, run a single pass and exit
     if "--once" in sys.argv:

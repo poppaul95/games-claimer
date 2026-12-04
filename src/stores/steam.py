@@ -40,8 +40,10 @@ class SteamClaimer(BaseClaimer):
         3. Claim all SteamDB games
         """
         logger.debug("Starting Steam claiming flow")
-
+        fallback_user = self.get_fallback_user()
         try:
+            await self.clear_login_issue(fallback_user)
+
             # Step 1: Open a browser with GPU acceleration enabled.
             await self.start_browser(
                 force_headful=True,
@@ -66,10 +68,17 @@ class SteamClaimer(BaseClaimer):
 
             # Step 3: Claim all SteamDB games
             for game in sdb_games:
-                await self._claim_game(game)
+                try:
+                    await self._claim_game(game)
+                except Exception as exc:
+                    logger.exception("Failed to claim Steam game '%s': %s", game.get("title"), exc)
+
+            if self.user:
+                await self.clear_login_issue(self.user)
 
         except Exception as exc:
             logger.exception("Fatal error")
+            await self.report_login_issue(self.user or fallback_user, str(exc))
             if cfg.notify_errors:
                 await notify(f"steam failed: {exc}")
         finally:
@@ -209,11 +218,7 @@ class SteamClaimer(BaseClaimer):
                         const text = (el.textContent || '').trim();
                         if (text.length > 0) return { loggedIn: true, user: text };
                     }
-                    const links = document.querySelectorAll('a.global_action_link');
-                    for (const a of links) {
-                        if (a.getAttribute('href')?.includes('/login/')) return { loggedIn: false, user: '' };
-                    }
-                    return { loggedIn: true, user: '' };
+                    return { loggedIn: false, user: '' };
                 })())
                 """
             )
@@ -237,6 +242,22 @@ class SteamClaimer(BaseClaimer):
         await self.sleep(2)
         await self._dismiss_cookie_banner()
 
+        # Manual login mode: skip automated typing and go directly to VNC wait
+        if self.manual_login:
+            logger.info("Manual login mode active. Waiting for Steam VNC login...")
+            logged_in = await self._wait_for_vnc_login(_is_logged_in)
+            if not logged_in:
+                logger.warning("VNC login timed out – skipping.")
+                raise RuntimeError("VNC login timed out")
+            await self.page.get(return_url)
+            await self.sleep(3)
+            if await _is_logged_in():
+                self.log_signed_in()
+                return
+            else:
+                logger.warning("Could not verify login.")
+                raise RuntimeError("Could not verify login after sign-in attempt")
+
         username, password = cfg.steam_username, cfg.steam_password
         if username and password:
             await self._do_login()
@@ -259,7 +280,7 @@ class SteamClaimer(BaseClaimer):
         logged_in = await self._wait_for_vnc_login(_is_logged_in)
         if not logged_in:
             logger.warning("VNC login timed out – skipping.")
-            return
+            raise RuntimeError("VNC login timed out")
 
         # Verify login and get username
         await self.page.get(return_url)
@@ -267,8 +288,8 @@ class SteamClaimer(BaseClaimer):
         if await _is_logged_in():
             self.log_signed_in()
         else:
-            self.user = cfg.steam_username or "unknown"
-            logger.warning("Could not verify login, continuing as %s", self.user)
+            logger.warning("Could not verify login.")
+            raise RuntimeError("Could not verify login after sign-in attempt")
 
     async def _do_login(self) -> None:
         """Perform Steam login with stored credentials.
@@ -690,17 +711,36 @@ class SteamClaimer(BaseClaimer):
             await self.take_screenshot(f"steam_fail_{filenamify(page_title)}")
             return
 
-        logger.info("✓ Claimed '%s'!", page_title)
+        # Verify ownership by reloading/checking .game_area_already_owned
+        owned_verified = False
+        for _ in range(3):
+            owned_verified = await self.page.evaluate("!!document.querySelector('.game_area_already_owned')")
+            if owned_verified:
+                break
+            await self.sleep(2)
+
+        if not owned_verified:
+            # Reload page once to verify definitively
+            await self.page.get(current_url)
+            await self.sleep(3)
+            owned_verified = await self.page.evaluate("!!document.querySelector('.game_area_already_owned')")
+
+        if owned_verified:
+            logger.info("✓ [bold green]Verified in Steam library:[/bold green] '%s'", page_title)
+            final_status = "claimed"
+        else:
+            logger.warning("Could not verify ownership for '%s' after claim.", page_title)
+            final_status = "failed"
 
         async with async_session() as session:
             obj, _ = await get_or_create(
                 session, store="steam", user=self.user or "unknown",
-                game_id=app_id, title=page_title, url=current_url, status="claimed",
+                game_id=app_id, title=page_title, url=current_url, status=final_status,
             )
-            obj.status = "claimed"
+            obj.status = final_status
             await session.commit()
-            
-        notify_game["status"] = "claimed"
+
+        notify_game["status"] = final_status
         await self.take_screenshot(f"steam_{filenamify(page_title)}")
 
     # ------------------------------------------------------------------
@@ -816,11 +856,11 @@ class SteamClaimer(BaseClaimer):
             """
             (() => {
                 const day = document.querySelector('#ageDay');
-                if (day) day.value = '21';
+                if (day) { day.value = '21'; day.dispatchEvent(new Event('change', { bubbles: true })); }
                 const month = document.querySelector('#ageMonth');
-                if (month) month.value = 'January';
+                if (month) { month.value = 'January'; month.dispatchEvent(new Event('change', { bubbles: true })); }
                 const year = document.querySelector('#ageYear');
-                if (year) year.value = '1990';
+                if (year) { year.value = '1990'; year.dispatchEvent(new Event('change', { bubbles: true })); }
                 const btn = document.querySelector('#view_product_page_btn');
                 if (btn) btn.click();
             })()
@@ -830,15 +870,16 @@ class SteamClaimer(BaseClaimer):
 
     @staticmethod
     def _extract_game_id(url: str) -> str | None:
-        """Extract the numeric app ID from a Steam URL."""
-        if "/app/" not in url:
-            return None
-        part = url.split("/app/")[1]
-        return part.split("/")[0] if "/" in part else part
+        """Extract the numeric app/sub/bundle ID from a Steam URL."""
+        for segment in ("/app/", "/sub/", "/bundle/"):
+            if segment in url:
+                part = url.split(segment)[1]
+                return part.split("/")[0].split("?")[0]
+        return None
 
 
-async def claim_steam() -> dict:
+async def claim_steam(manual_login: bool = False) -> dict:
     """Convenience entry point."""
-    claimer = SteamClaimer()
+    claimer = SteamClaimer(manual_login=manual_login)
     await claimer.run()
     return {"store": "Steam", "user": claimer.user, "games": claimer.notify_games}
